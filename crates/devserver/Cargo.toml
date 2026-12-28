@@ -1,0 +1,11 @@
+[package]
+name = "mos-devserver"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+mortgage-app.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tiny_http = "0.12"

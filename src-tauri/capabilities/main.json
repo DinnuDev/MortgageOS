@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The app window: one command into the Rust core, and opening the published rule sources in the system browser.",
+  "windows": ["main"],
+  "permissions": ["allow-call", { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://www.consumerfinance.gov/*" }] }]
+}

@@ -1,0 +1,23 @@
+[package]
+name = "mortgage-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mortgage-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true
+thiserror.workspace = true
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+rand = "0.8"
+zeroize = "1"
+
+[dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+tempfile = "3"
