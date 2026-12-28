@@ -42,6 +42,16 @@ npx @tauri-apps/cli@2 build
 
 Installers appear in `target/release/bundle`. `.github/workflows/build.yml` builds Windows, macOS and Linux installers on GitHub.
 
+## Microsoft Store package
+
+Every build also makes an `.msix` for the Microsoft Store, in the run's `Microsoft-Store-package` download. Microsoft signs it after review, so people who install from the Store see no warning.
+
+1. In [Partner Center](https://partner.microsoft.com/en-us/dashboard/home), reserve the name and open the app's product identity page.
+2. Copy the three values into `src-tauri/msix/store.json`: `Package/Identity/Name` to `identityName`, `Package/Identity/Publisher` to `publisher`, and `Package/Properties/PublisherDisplayName` to `publisherDisplayName`.
+3. Push, download the package from that run and upload it to the submission.
+
+By default, Windows deletes a Store app's data when the app is uninstalled. Tell people to back up their workspace first.
+
 ## Where your data lives
 
 One folder in your user profile (`com.mortgageos.desktop`) with two files: `workspace.db`, encrypted with SQLCipher, and `secrets.vault`, where provider credentials are sealed separately. Both open only with your passphrase. **A lost passphrase can't be recovered.** Back up both files together while the app is closed.
