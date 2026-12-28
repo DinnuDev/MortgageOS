@@ -31,6 +31,16 @@ jobs:
             target/release/bundle/dmg/*.dmg
             target/release/bundle/deb/*.deb
             target/release/bundle/appimage/*.AppImage
+      # For uploading to the Microsoft Store by hand. Kept off the Releases page: Windows only opens it once the Store has signed it.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./src-tauri/msix/build.ps1 -Build ${{ github.run_number }} -Test
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Microsoft-Store-package
+          if-no-files-found: error
+          path: target/release/bundle/msix/*.msix
   # Replaces the "latest-build" release, so the Releases page always has the newest installers.
   release:
     needs: installers
@@ -43,7 +53,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v4
-        with: { path: dist }
+        with: { path: dist, pattern: "MortgageOS-*" }
       - run: |
           set -euo pipefail
           if [ "$(gh api "repos/$GH_REPO/commits/main" -q .sha)" != "$GITHUB_SHA" ]; then
