@@ -4,6 +4,10 @@ An installable mortgage origination and servicing app. The core is Rust, the win
 
 > Use made-up data only. Provider connections are mocks, no money moves, and the seeded rules have not been reviewed by counsel.
 
+## Download
+
+The newest Windows (`.exe`), macOS (`.dmg`) and Linux (`.deb`, `.AppImage`) installers are on the [latest build](https://github.com/DinnuDev/MortgageOS/releases/tag/latest-build) page. Every push to `main` that passes its tests replaces them. They are unsigned, so Windows and macOS warn before opening them.
+
 ## Layout
 
 | Folder | What it holds |
