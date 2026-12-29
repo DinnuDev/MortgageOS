@@ -125,6 +125,33 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             cx.audit("Ledger adjustment", &id, format!("{} to {}, {}: {w}", gl_name(from), gl_name(to), usd(v)));
             cx.say("Adjustment posted.");
         }
+        LateRun {} => {
+            let pol = cx.pol.clone();
+            let (grace, pct) = (pol.get().param("late.grace"), pol.get().param("late.pct"));
+            let ids: Vec<String> = cx.d.accts.iter().filter(|a| a.paid.is_none() && a.bk.is_none()).map(|a| a.id.clone()).collect();
+            let (mut n, mut sum) = (0, 0);
+            for id in ids {
+                let a = cx.acct(&id)?;
+                // One fee for each missed installment, never a fee on a fee. The key makes a second run harmless.
+                let due: Vec<NaiveDate> = (0..a.missed(today))
+                    .map(|i| mortgage_domain::calendar::add_months(a.next, i as i32))
+                    .filter(|d| mortgage_domain::calendar::diff(*d, today) > grace)
+                    .collect();
+                let fee = mortgage_domain::money::frac(a.pi, pct, 100);
+                for d in due {
+                    let key = format!("late-{id}-{d}");
+                    if fee == 0 || cx.acct(&id)?.ledger.iter().any(|e| e.key == key) {
+                        continue;
+                    }
+                    let e = cx.entry("FEE", format!("Late fee for {}", fmt(d)), "Rule: late fee", key);
+                    cx.acct(&id)?.post(e, vec![dr(Gl::Feer, fee), cr(Gl::Fee, fee)], 0)?;
+                    cx.audit("Late fee posted", &id, format!("{} for {d}", usd(fee)));
+                    n += 1;
+                    sum += fee;
+                }
+            }
+            cx.say(if n == 0 { "No late fees are due.".into() } else { format!("Posted {n} late fees, {} in all.", usd(sum)) });
+        }
         ANote { id, x } => {
             let m = cx.msg(text(&x, "a note")?);
             let t = m.x.clone();

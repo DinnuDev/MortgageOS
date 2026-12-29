@@ -6,6 +6,7 @@ use crate::h_loan::{first_payment, opening_escrow};
 use crate::store::{audit_page, Data};
 use mortgage_domain::access::Role;
 use mortgage_domain::calc::ratios;
+use mortgage_domain::flow;
 use mortgage_domain::gates::{self, File, Policy};
 use mortgage_domain::ledger::month_interest;
 use mortgage_domain::model::*;
@@ -21,11 +22,16 @@ fn with(v: &impl Serialize, x: Value) -> Res<Value> {
 fn loan(l: &Loan, d: &Data, p: &Policy) -> Res<Value> {
     let f = File { loan: l, docs: &d.docs, cases: &d.cases };
     let why = gates::attention(f, p);
+    let (fl, nx) = (p.flow(l), gates::next(l, p));
+    let steps = flow::path(l, fl);
+    let at = steps.iter().position(|s| *s == (l.stage, l.sub.clone())).unwrap_or(l.stage as usize);
+    let path: Vec<_> = steps.iter().map(|(s, x)| flow::name(*s, x.as_deref(), fl)).collect();
     with(
         l,
         json!({
-            "calc": ratios(l), "gates": if l.stage < 8 { gates::gates(f, p, l.stage) } else { vec![] }, "open": gates::blocking(f, p).len(), "attn": why.is_some(), "why": why.unwrap_or_default(),
-            "missing": f.missing(p), "required": p.docs.iter().filter(|r| r.applies == "all" || r.applies == l.purpose.label()).map(|r| &r.kind).collect::<Vec<_>>(),
+            "calc": ratios(l, &d.tenant), "gates": gates::current(f, p), "open": gates::blocking(f, p).len(), "attn": why.is_some(), "why": why.unwrap_or_default(),
+            "missing": f.missing(p), "required": f.required(p),
+            "path": path, "at": at, "place": flow::name(l.stage, l.sub.as_deref(), fl), "next": flow::name(nx.0, nx.1.as_deref(), fl),
             "leDue": gates::le_due(l, p), "earliest": gates::earliest_close(l, p), "rescind": gates::rescission_ends(l, p), "firstPay": l.funding.funded.map(first_payment), "openEsc": opening_escrow(l),
             "cost": mortgage_domain::calc::payment(l.amount, l.note_rate(), l.term),
         }),
@@ -74,6 +80,8 @@ fn for_borrower(l: &Loan) -> Loan {
         post: PostClose::default(),
         income_src: String::new(),
         lo: String::new(),
+        steps: Default::default(),
+        sub: None,
         ..l.clone()
     }
 }
@@ -110,11 +118,11 @@ pub fn build(db: &rusqlite::Connection, d: &Data, me: &User, pol: &Pol, s: Share
     let p = pol.get();
     let role = me.role();
     let (staff, operator) = (role.is_staff(), role == Role::Operator);
-    let service = role.sees_servicing() && d.tenant.mods.iter().any(|m| m == "service");
+    let service = me.sees_servicing() && d.tenant.mods.iter().any(|m| m == "service");
     let admin = role == Role::Admin;
     let audit = if staff || operator { audit_page(db, &d.tenant.id, 900)? } else { vec![] };
     let mut o = json!({
-        "sample": s.sample, "clock": s.clock, "today": pol.today, "now": s.now, "tour": s.tour, "personas": s.personas, "actor": me.id, "me": me, "can": d.tenant.perms(role),
+        "sample": s.sample, "clock": s.clock, "today": pol.today, "now": s.now, "tour": s.tour, "personas": s.personas, "actor": me.id, "me": me, "can": d.tenant.perms_of(me),
         "tenants": [], "users": [], "branches": [], "loans": [], "docs": [], "cases": [], "alerts": [], "leads": [], "tasks": [], "notes": [], "conns": [], "calls": [], "hooks": [], "accts": [], "lossmit": [], "complaints": [], "rules": [], "grants": [], "incidents": [], "audit": [],
         "jobs": d.jobs.len(), "settle": s.settle, "iso": s.iso,
     });
@@ -157,6 +165,7 @@ pub fn build(db: &rusqlite::Connection, d: &Data, me: &User, pol: &Pol, s: Share
                 let mut v = loan(&l, d, &p)?;
                 v["x"]["gates"] = json!([]);
                 v["x"]["why"] = json!("");
+                v["x"]["path"] = json!([]);
                 v["x"]["attn"] = json!(false);
                 v["x"]["open"] = json!(0);
                 out.push(v);
@@ -177,7 +186,16 @@ pub fn build(db: &rusqlite::Connection, d: &Data, me: &User, pol: &Pol, s: Share
     put("tenants", json!([t]));
     put("users", json!(d.users));
     put("branches", json!(d.branches));
-    put("rules", json!(d.rules));
+    let rules: Vec<Rule> = d
+        .rules
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            r.settle(pol.today);
+            r
+        })
+        .collect();
+    put("rules", json!(rules));
     put("grants", json!(d.grants));
     put("hooks", json!(d.hooks));
     put("alerts", json!(d.alerts));
@@ -213,7 +231,7 @@ pub fn build(db: &rusqlite::Connection, d: &Data, me: &User, pol: &Pol, s: Share
                 .collect::<Res<Vec<_>>>()?),
         );
     }
-    let insight = matches!(role, Role::Admin | Role::Compliance | Role::Funder);
+    let insight = !me.scoped() && [Role::Admin, Role::Compliance, Role::Funder].iter().any(|r| me.has(*r));
     put(
         "audit",
         json!(audit
@@ -229,7 +247,7 @@ pub fn build(db: &rusqlite::Connection, d: &Data, me: &User, pol: &Pol, s: Share
         json!((0..8)
             .map(|i| gates::gates(File { loan: &blank, docs: &[], cases: &[] }, &p, i)
                 .iter()
-                .map(|g| json!({ "label": g.label, "role": g.role }))
+                .map(|g| json!({ "k": g.k, "label": g.label, "role": g.role, "days": g.days, "optional": flow::OPTIONAL.contains(&g.k.as_str()) }))
                 .collect::<Vec<_>>())
             .collect::<Vec<_>>()),
     );

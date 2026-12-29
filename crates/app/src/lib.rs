@@ -5,6 +5,7 @@ pub mod error;
 mod h_admin;
 mod h_loan;
 mod h_serv;
+mod h_setup;
 pub mod secrets;
 mod seed;
 mod snapshot;
@@ -159,6 +160,8 @@ impl App {
         let db = store::open(&self.db_path(), passphrase)?;
         let secrets = SecretBroker::open(&self.vault_path(), passphrase)?;
         let actor: String = store::meta(&db, "actor")?;
+        let mut db = db;
+        upgrade(&mut db)?;
         let mut o = Open { db, secrets, actor, used: Instant::now(), idle_min: 30 };
         let relock: bool = store::meta(&o.db, "locked")?;
         if relock {
@@ -231,13 +234,15 @@ impl App {
         let o = self.need()?;
         let (t, me) = person(&o.db, &o.actor)?;
         let operator = me.role() == Role::Operator;
-        let d = if operator { Data::load_control(&o.db, &t)? } else { Data::load(&o.db, &t)? };
+        let mut d = if operator { Data::load_control(&o.db, &t)? } else { Data::load(&o.db, &t)? };
+        // This copy is only read, so what a person may not see is dropped from it here.
+        d.keep_only(&me);
         let (today, now) = moment(&o.db)?;
         let mut all = vec![];
         for id in store::tenant_ids(&o.db)? {
             all.push(Data::load_control(&o.db, &id)?);
         }
-        let personas = all.iter().flat_map(|x| x.users.iter().filter(|u| !u.off && !matches!(x.tenant.status, TenantStatus::Suspended | TenantStatus::Closed)).map(|u| json!({ "id": u.id, "t": x.tenant.id, "name": u.name, "role": u.role(), "tname": x.tenant.name, "made": x.tenant.made, "perms": if x.tenant.id == t { json!(x.tenant.perms(u.role())) } else { json!([]) } }))).collect::<Vec<_>>();
+        let personas = all.iter().flat_map(|x| x.users.iter().filter(|u| !u.off && !matches!(x.tenant.status, TenantStatus::Suspended | TenantStatus::Closed)).map(|u| json!({ "id": u.id, "t": x.tenant.id, "name": u.name, "role": u.role(), "tname": x.tenant.name, "made": x.tenant.made, "perms": if x.tenant.id == t { json!(x.tenant.perms_of(u)) } else { json!([]) } }))).collect::<Vec<_>>();
         let grants = if operator { all.iter().flat_map(|x| x.grants.clone()).collect() } else { vec![] };
         let s = snapshot::Shared {
             personas: json!(personas),
@@ -258,7 +263,7 @@ impl App {
     pub fn execute(&mut self, name: &str, args: Value) -> Res<Value> {
         let o = self.need()?;
         let cmd: Cmd = serde_json::from_value(json!({ "name": name, "args": args }))?;
-        match run(o, cmd) {
+        match run(o, cmd, &args) {
             Err(e @ (AppError::NotFound | AppError::Denied(_))) => {
                 refused(o, name, &args, &e)?;
                 Err(e)
@@ -271,7 +276,8 @@ impl App {
         let o = self.need()?;
         let (t, _) = person(&o.db, &o.actor)?;
         if store::exists_for(&o.db, &t, kind, id)? {
-            return Ok(true);
+            let (_, me) = person(&o.db, &o.actor)?;
+            return Ok(!me.scoped() || !Data::load(&o.db, &t)?.hidden(&me).contains(id));
         }
         refused(o, "open", &json!({ "id": id }), &AppError::NotFound)?;
         Ok(false)
@@ -316,13 +322,14 @@ impl App {
         if !me.role().is_staff() {
             return Err(AppError::Denied(Perm::LoanCreate));
         }
-        let d = Data::load(&o.db, &t)?;
+        let mut d = Data::load(&o.db, &t)?;
+        d.keep_only(&me);
         let (today, _) = moment(&o.db)?;
         let s = |k: &str| a[k].as_str().map(String::from).unwrap_or_else(|| if a[k].is_null() { String::new() } else { a[k].to_string() });
         let c = |k: &str| parse_cents(&s(k)).filter(|v| *v > 0).unwrap_or(0);
         let loan = || d.loans.iter().find(|l| l.id == s("id")).ok_or(AppError::NotFound);
         let acct = || {
-            if me.role().sees_servicing() {
+            if me.sees_servicing() {
                 d.accts.iter().find(|l| l.id == s("id")).ok_or(AppError::NotFound)
             } else {
                 Err(AppError::NotFound)
@@ -331,8 +338,10 @@ impl App {
         Ok(match kind {
             "draft" => {
                 let (v, amt) = (c("value"), c("amount"));
-                let (tax, ins) =
-                    (if c("tax") > 0 { c("tax") } else { frac(v, 118, 10_000) }, if c("ins") > 0 { c("ins") } else { frac(v, 42, 10_000) });
+                let (tax, ins) = (
+                    if c("tax") > 0 { c("tax") } else { calc::yearly_estimate(v, d.tenant.params.tax_pct) },
+                    if c("ins") > 0 { c("ins") } else { calc::yearly_estimate(v, d.tenant.params.ins_pct) },
+                );
                 let p = calc::product(&d.tenant, &s("product")).cloned();
                 let house = p.as_ref().filter(|_| amt > 0).map(|p| calc::payment(amt, p.base, p.term) + frac(tax + ins, 1, 12) + c("hoa"));
                 let inc = c("inc") + c("inc2");
@@ -349,7 +358,7 @@ impl App {
                 if let Some(i) = l.incomes.first_mut() {
                     i.mo = c("mo");
                 }
-                json!({ "dti": calc::ratios(&l).dti })
+                json!({ "dti": calc::ratios(&l, &d.tenant).dti })
             }
             "allocate" => {
                 let x = acct()?;
@@ -359,6 +368,35 @@ impl App {
                 let mut v = serde_json::to_value(r)?;
                 v["next"] = json!(n);
                 v
+            }
+            // Walk one made-up loan through a flow version, so it can be checked before anyone uses it.
+            "flow" => {
+                let f = match s("v").as_str() {
+                    "draft" => d.tenant.draft.clone(),
+                    v => d.tenant.flows.iter().find(|f| f.v.to_string() == v).cloned(),
+                }
+                .unwrap_or_default();
+                let l = Loan {
+                    flow: 1,
+                    purpose: if s("purpose") == "Refinance" { Purpose::Refinance } else { Purpose::Purchase },
+                    occ: "Primary residence".into(),
+                    product: s("product"),
+                    state: s("state"),
+                    amount: c("amount"),
+                    ..Default::default()
+                };
+                let mut pol = Pol::of(&d.tenant, &d.rules, today);
+                pol.set_flow(Flow { v: 1, ..f });
+                let p = pol.get();
+                let steps = mortgage_domain::flow::path(&l, p.flow(&l));
+                json!(steps
+                    .into_iter()
+                    .map(|(stage, sub)| {
+                        let l = Loan { stage, sub, ..l.clone() };
+                        let f = mortgage_domain::gates::File { loan: &l, docs: &[], cases: &[] };
+                        json!({ "name": mortgage_domain::flow::name(stage, l.sub.as_deref(), p.flow(&l)), "own": l.sub.is_some(), "steps": mortgage_domain::gates::current(f, &p).iter().map(|g| json!({ "label": g.label, "role": g.role, "days": g.days, "own": g.own })).collect::<Vec<_>>() })
+                    })
+                    .collect::<Vec<_>>())
             }
             "payoff" => serde_json::to_value(servicing::payoff(acct()?, cx::date(&s("good"))?))?,
             _ => return Err(AppError::NotFound),
@@ -378,6 +416,23 @@ impl App {
     }
 }
 
+/// Workspaces made by an older version get the rules added since. They wait for approval like any other.
+fn upgrade(db: &mut rusqlite::Connection) -> Res<()> {
+    for t in store::tenant_ids(db)? {
+        let mut d = Data::load_control(db, &t)?;
+        if d.rules.is_empty() {
+            continue;
+        }
+        let new: Vec<Rule> = mortgage_domain::reference::rules().into_iter().filter(|r| !d.rules.iter().any(|x| x.id == r.id)).collect();
+        if !new.is_empty() {
+            d.rules.extend(new);
+            let tx = db.transaction()?;
+            d.save(&tx)?;
+            tx.commit()?;
+        }
+    }
+    Ok(())
+}
 fn remove(p: &Path) -> Res<()> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -454,7 +509,7 @@ fn allowed(cmd: &Cmd, d: &Data, me: &User) -> Res<()> {
     if matches!(t.status, TenantStatus::Suspended | TenantStatus::Closed) {
         return refuse("This organization is suspended.");
     }
-    let perms = t.perms(role);
+    let perms = t.perms_of(me);
     match cmd.need() {
         Need::Any(p) => {
             if !p.iter().any(|x| perms.contains(x)) {
@@ -477,7 +532,7 @@ fn allowed(cmd: &Cmd, d: &Data, me: &User) -> Res<()> {
         if !has("service") {
             return refuse("Servicing isn’t included for this organization.");
         }
-        if !role.sees_servicing() {
+        if !me.sees_servicing() {
             return Err(AppError::NotFound);
         }
     }
@@ -491,7 +546,7 @@ fn allowed(cmd: &Cmd, d: &Data, me: &User) -> Res<()> {
     }
     Ok(())
 }
-fn run(o: &mut Open, cmd: Cmd) -> Res<Value> {
+fn run(o: &mut Open, cmd: Cmd, args: &Value) -> Res<Value> {
     let (t, me) = person(&o.db, &o.actor)?;
     let (today, now) = moment(&o.db)?;
     if me.role() == Role::Operator {
@@ -499,6 +554,13 @@ fn run(o: &mut Open, cmd: Cmd) -> Res<Value> {
     }
     let d = Data::load(&o.db, &t)?;
     allowed(&cmd, &d, &me)?;
+    if me.scoped() {
+        let hidden = d.hidden(&me);
+        let hit = |v: &Value| v.as_str().and_then(|s| s.split(' ').next()).is_some_and(|s| hidden.contains(s));
+        if args.as_object().is_some_and(|o| o.values().any(hit)) {
+            return Err(AppError::NotFound);
+        }
+    }
     let mut cx = Cx::new(d, me, today, now, &mut o.secrets);
     use Cmd::*;
     match cmd {

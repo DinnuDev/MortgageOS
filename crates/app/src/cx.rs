@@ -18,13 +18,17 @@ pub struct Pol {
     hol: Vec<Holiday>,
     rules: Vec<Rule>,
     docs: Vec<DocReq>,
+    flows: Vec<Flow>,
 }
 impl Pol {
     pub fn of(t: &Tenant, rules: &[Rule], today: NaiveDate) -> Self {
-        Pol { today, hol: t.holidays.clone(), rules: rules.to_vec(), docs: t.doc_req.clone() }
+        Pol { today, hol: t.holidays.clone(), rules: rules.to_vec(), docs: t.doc_req.clone(), flows: t.flows.clone() }
+    }
+    pub fn set_flow(&mut self, f: Flow) {
+        self.flows = vec![f];
     }
     pub fn get(&self) -> Policy<'_> {
-        Policy { today: self.today, hol: &self.hol, rules: &self.rules, docs: &self.docs }
+        Policy { today: self.today, hol: &self.hol, rules: &self.rules, docs: &self.docs, flows: &self.flows }
     }
 }
 
@@ -167,6 +171,24 @@ impl<'a> Cx<'a> {
         Ok(Some(name))
     }
 
+    /// Fill in one of the organization's templates. Details follow the text when the template has no place for them.
+    pub fn letter(&self, template: &str, l: &Loan, details: &str) -> String {
+        let t = &self.d.tenant;
+        let body = t.tpl.iter().find(|x| x.n == template).map(|x| x.body.as_str()).unwrap_or("{{details}}");
+        let place = body.contains("{{details}}");
+        let s = body
+            .replace("{{borrower_name}}", &l.name)
+            .replace("{{loan_number}}", &l.id)
+            .replace("{{tenant_name}}", if t.dba.is_empty() { &t.name } else { &t.dba })
+            .replace("{{contact_phone}}", self.d.users.iter().find(|u| u.id == l.lo).map(|u| u.phone.as_str()).unwrap_or_default())
+            .replace("{{details}}", details);
+        let s = s.trim();
+        if place || details.is_empty() {
+            s.into()
+        } else {
+            format!("{s}\n\n{details}")
+        }
+    }
     pub fn manual_task(&mut self, title: &str, href: String, r: &str, who: String, role: mortgage_domain::access::Role, due: i64) {
         self.d.tasks.push(Task {
             id: uid("TK"),
@@ -190,17 +212,16 @@ pub fn project_tasks(d: &mut Data, p: &Policy, now: &str) {
         for g in gates::blocking(File { loan: l, docs: &d.docs, cases: &d.cases }, p) {
             let key = format!("{}:{}:{}", l.id, l.stage, g.k);
             if !d.tasks.iter().any(|t| t.done.is_none() && t.key.as_deref() == Some(&key)) {
-                let (title, days) = gates::task_for(g.k);
                 fresh.push(Task {
                     id: uid("TK"),
                     key: Some(key.clone()),
-                    title: title.into(),
+                    title: g.task.clone(),
                     why: g.why.clone(),
                     href: format!("loan-{}-{}", l.id, g.tab),
                     reference: l.id.clone(),
                     who: l.name.clone(),
                     role: Some(g.role),
-                    due: add(p.today, days),
+                    due: add(p.today, g.days),
                     ..Default::default()
                 });
             }

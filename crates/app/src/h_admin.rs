@@ -106,7 +106,7 @@ fn test(cx: &mut Cx, id: &str) -> Res<()> {
     Ok(())
 }
 fn approve(cx: &mut Cx, id: &str) -> Res<bool> {
-    let (uid, name) = (cx.me.id.clone(), cx.me.name.clone());
+    let (uid, name, today) = (cx.me.id.clone(), cx.me.name.clone(), cx.today);
     let r = rule(cx, id)?;
     if r.next.is_none() && r.status == RuleStatus::Approved {
         return Ok(true);
@@ -116,15 +116,18 @@ fn approve(cx: &mut Cx, id: &str) -> Res<bool> {
             return Ok(false);
         }
         let n = n.clone();
-        r.param = n.param;
-        r.eff = n.eff;
+        r.settle(today);
         r.v += 1;
         r.next = None;
+        // A date in the future waits. Until then the value in force stays in force.
+        r.later = Some(n);
+        r.settle(today);
     }
     r.status = RuleStatus::Approved;
     r.by = Some(name);
-    let (n, p, v) = (r.n.clone(), r.param, r.v);
-    cx.audit("Rule approved", id, format!("{n} {p}. Version {v}"));
+    let from = r.later.as_ref().and_then(|x| x.eff).map(|e| format!(" from {e}")).unwrap_or_default();
+    let (n, p, v) = (r.n.clone(), r.later.as_ref().map(|x| x.param).unwrap_or(r.param), r.v);
+    cx.audit("Rule approved", id, format!("{n} {p}{from}. Version {v}"));
     Ok(true)
 }
 
@@ -169,28 +172,11 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             cx.d.branches.push(Branch { id: uid("BR"), name: n.clone(), state, addr, mgr });
             cx.audit("Branch added", &n, "");
         }
-        Inv { name, email, role, branch } => {
-            if !role.is_staff() {
-                return refuse("Choose a staff role.");
-            }
-            text(&name, "a name")?;
-            if cx.d.users.iter().any(|u| u.email.eq_ignore_ascii_case(email.trim())) {
-                return refuse("Someone with this email is already here.");
-            }
-            cx.d.users.push(User {
-                id: uid("u"),
-                name: name.clone(),
-                role: Some(role),
-                email: email.trim().into(),
-                branch,
-                off: true,
-                invited: true,
-                ..Default::default()
-            });
-            cx.audit("User invited", &name, role.label());
-            cx.say("Invitation recorded. No email is sent yet.");
-        }
+        Inv { name, email, role, branch } => crate::h_setup::invite(cx, &name, &email, role, branch)?,
         UAcc { id } => {
+            if cx.d.tenant.asks.iter().any(|a| a.act == AskDo::Join { id: id.clone() }) {
+                return refuse("This role carries authority, so a second person must approve the invitation first.");
+            }
             let u = user(cx, &id)?;
             if !u.invited {
                 return refuse("There is no open invitation.");
@@ -216,19 +202,7 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             let (o, n) = (u.off, u.name.clone());
             cx.audit(if o { "User turned off" } else { "User turned on" }, &n, "");
         }
-        Urole { id, v } => {
-            if id == cx.me.id {
-                return refuse("Someone else must change your role.");
-            }
-            if !v.is_staff() {
-                return refuse("Choose a staff role.");
-            }
-            let u = user(cx, &id)?;
-            let o = u.role().label();
-            u.role = Some(v);
-            let n = u.name.clone();
-            cx.audit("User role changed", &n, format!("{o} to {}", v.label()));
-        }
+        Urole { id, v } => crate::h_setup::set_role(cx, &id, v, vec![], String::new())?,
         Rperm { r, k, v } => {
             if !r.is_staff() || matches!(k, Perm::Platform | Perm::Borrower | Perm::Partner) {
                 return refuse("That permission can’t be assigned.");
@@ -236,17 +210,10 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             if r == Role::Admin && k == Perm::Admin && !v {
                 return refuse("Administrators keep this permission, so the workspace can’t be locked out.");
             }
-            let mut p = cx.d.tenant.perms(r);
-            p.retain(|x| *x != k);
-            if v {
-                p.push(k);
-            }
-            cx.d.tenant.roles.insert(r, p);
-            cx.audit("Role changed", r.label(), format!("{}: {}", if v { "Added" } else { "Removed" }, k.key()));
+            crate::h_setup::set_perm(cx, r, k, v);
         }
         RoleD {} => {
-            cx.d.tenant.roles.clear();
-            cx.audit("Roles restored", "All roles", "");
+            crate::h_setup::restore_roles(cx);
         }
         Prod { items } => {
             let mut ps = if cx.d.tenant.products.is_empty() { rf::products() } else { cx.d.tenant.products.clone() };
@@ -304,19 +271,6 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             if skip > 0 {
                 cx.say("Changes you proposed yourself still need someone else.");
             }
-        }
-        Wf { i } => {
-            let w = cx.d.tenant.wfs.get_mut(i).ok_or(AppError::NotFound)?;
-            w.on = !w.on;
-            let (o, n) = (w.on, w.n.clone());
-            cx.audit(if o { "Workflow on" } else { "Workflow off" }, &n, "");
-        }
-        Wfv { i } => {
-            let w = cx.d.tenant.wfs.get_mut(i).ok_or(AppError::NotFound)?;
-            w.v += 1;
-            let (v, n) = (w.v, w.n.clone());
-            cx.audit("Workflow version published", &n, format!("Version {v}"));
-            cx.say(format!("{n} is now version {v} for new loans."));
         }
         TplOk {} => {
             cx.d.tenant.tpl_ok = true;
@@ -572,7 +526,7 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
                 .insert(0, Incident { id: uid("IN"), title: t.clone(), sev, tenants, at: Some(today), status: "Investigating".into() });
             cx.audit("Incident opened", &t, "");
         }
-        _ => return Err(AppError::NotFound),
+        other => return crate::h_setup::run(cx, other),
     }
     Ok(())
 }
@@ -602,7 +556,6 @@ pub fn blank_tenant(id: &str, name: &str) -> Tenant {
         retention: Retention { loan: 7, serv: 7, comms: 3, audit: 7 },
         holidays: rf::federal_holidays(),
         doc_req: rf::doc_reqs(),
-        wfs: rf::workflows(),
         tpl: rf::templates(),
         ..Default::default()
     }
