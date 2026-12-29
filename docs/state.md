@@ -24,7 +24,7 @@
 - The React screens and document reading from the earlier app.
 - Enforcement of second factor, single sign-on and record retention. They are only recorded.
 - Reordering or removing the built-in stages. The law sets most of that order, so this is on purpose.
-- Signed installers and automatic updates.
+- Signed installers, and the app updating itself. New versions are downloaded by hand.
 
 ## Before real borrower data
 Counsel review of every rule and template, a security review, vendor contracts, real sign-in, backups with a tested restore, and code signing.
