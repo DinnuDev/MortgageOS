@@ -24,13 +24,16 @@ impl Num {
     }
 }
 
+fn zero() -> Num {
+    Num::S("0".into())
+}
 /// One ticked box arrives as text, several as a list.
-fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+fn one_or_many<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum V {
-        One(String),
-        Many(Vec<String>),
+    enum V<T> {
+        One(T),
+        Many(Vec<T>),
     }
     Ok(match V::deserialize(d)? {
         V::One(s) => vec![s],
@@ -331,6 +334,8 @@ pub enum Cmd {
         note: String,
         #[serde(default)]
         std: Option<String>,
+        #[serde(default)]
+        principal: String,
     },
     CSub {
         id: String,
@@ -560,6 +565,192 @@ pub enum Cmd {
         x: String,
         ev: String,
     },
+    StepDone {
+        id: String,
+        s: String,
+        reason: String,
+    },
+    SendBack {
+        id: String,
+        reason: String,
+    },
+    LateRun {},
+    // people and authority
+    AskOk {
+        id: String,
+    },
+    AskNo {
+        id: String,
+    },
+    URole {
+        id: String,
+        role: Role,
+        #[serde(default, deserialize_with = "one_or_many")]
+        extra: Vec<Role>,
+        #[serde(default)]
+        custom: String,
+    },
+    UEdit {
+        id: String,
+        name: String,
+        email: String,
+        phone: String,
+        branch: String,
+        nmls: String,
+        scope: String,
+        limit: String,
+    },
+    ULic {
+        id: String,
+        state: String,
+        no: String,
+        exp: String,
+    },
+    ULicX {
+        id: String,
+        state: String,
+    },
+    UAway {
+        id: String,
+        until: String,
+        #[serde(default)]
+        cover: String,
+    },
+    UMove {
+        from: String,
+        to: String,
+    },
+    UImport {
+        text: String,
+    },
+    UReview {},
+    CRole {
+        #[serde(default)]
+        id: String,
+        title: String,
+        base: Role,
+        #[serde(default, deserialize_with = "one_or_many")]
+        perms: Vec<Perm>,
+    },
+    CRoleX {
+        id: String,
+    },
+    // the loan flow
+    FNew {
+        #[serde(default)]
+        v: Option<Num>,
+    },
+    FDrop {},
+    FStage {
+        #[serde(default)]
+        id: String,
+        title: String,
+        after: Num,
+    },
+    FStageX {
+        id: String,
+    },
+    FStep {
+        #[serde(default)]
+        id: String,
+        at: String,
+        title: String,
+        role: Role,
+        days: Num,
+        purpose: String,
+        #[serde(default, deserialize_with = "one_or_many")]
+        products: Vec<String>,
+        #[serde(default, deserialize_with = "one_or_many")]
+        states: Vec<String>,
+        min: String,
+        max: String,
+    },
+    FStepX {
+        id: String,
+    },
+    FMove {
+        id: String,
+        up: bool,
+    },
+    FBuilt {
+        k: String,
+        role: Role,
+        days: Num,
+        #[serde(default)]
+        on: Option<String>,
+    },
+    FSend {
+        note: String,
+    },
+    FBack {
+        reason: String,
+    },
+    FOk {},
+    // products, documents and numbers
+    ProdPut {
+        #[serde(default)]
+        was: String,
+        title: String,
+        ltv: Num,
+        dti: Num,
+        fico: Num,
+        base: Num,
+        term: Num,
+        min: String,
+        max: String,
+        #[serde(default, deserialize_with = "one_or_many")]
+        states: Vec<String>,
+        purpose: String,
+        mi: String,
+    },
+    ProdX {
+        title: String,
+    },
+    DReq {
+        kind: String,
+        applies: String,
+        product: String,
+    },
+    Par {
+        prefix: String,
+        tax_pct: Num,
+        ins_pct: Num,
+        mi_pct: Num,
+        reserves: Num,
+        point: Num,
+        #[serde(default)]
+        lock_two: Option<String>,
+        #[serde(default)]
+        lic_need: Option<String>,
+    },
+    PFee {
+        title: String,
+        pct: Num,
+        amt: String,
+        purpose: String,
+    },
+    PAdj {
+        k: String,
+        #[serde(default = "zero")]
+        min: Num,
+        #[serde(default = "zero")]
+        max: Num,
+        #[serde(default)]
+        occ: String,
+        add: Num,
+    },
+    PCond {
+        cat: CondCat,
+        text: String,
+    },
+    PPick {
+        k: String,
+        v: String,
+    },
+    ParX {
+        k: String,
+        i: usize,
+    },
     // tenant administration
     TNext {},
     Org {
@@ -619,12 +810,6 @@ pub enum Cmd {
         id: String,
     },
     RAll {},
-    Wf {
-        i: usize,
-    },
-    Wfv {
-        i: usize,
-    },
     TplOk {},
     Tpl {
         i: usize,
@@ -783,6 +968,7 @@ impl Cmd {
                 | QuoteS { .. }
                 | PayGo { .. }
                 | Rel { .. }
+                | LateRun {}
         )
     }
     pub fn administration(&self) -> bool {
@@ -804,16 +990,18 @@ impl Cmd {
             | TRecv { .. }
             | DiscRecv { .. }
             | ANote { .. }
+            | StepDone { .. }
             | QuoteS { .. } => Staff,
             Msg { .. } => StaffOrBorrower,
             NewLead { .. } | SubmitApp { .. } => Any(&[LoanCreate]),
-            Advance { .. } => Any(&[Perm::Advance]),
+            Advance { .. } | SendBack { .. } => Any(&[Perm::Advance]),
             Withdraw { .. } | Consent { .. } | App { .. } => Any(&[LoanEdit]),
             Hold { .. } | FrHold { .. } | Case { .. } | CaseHold { .. } => Any(&[HoldPlace]),
             CaseEv { .. } => Any(&[HoldPlace, Legal]),
             Release { .. } => Any(&[HoldRelease]),
             Inc { .. } | IncUse { .. } | IncAdd { .. } | DebtO { .. } => Any(&[LoanEdit, Decide]),
-            LockReq { .. } | LockOk { .. } | LockExt { .. } => Any(&[Perm::Lock]),
+            LockOk { .. } => Any(&[LockConfirm]),
+            LockReq { .. } | LockExt { .. } => Any(&[Perm::Lock]),
             DocReq { .. } | Ingest { .. } | Resolve { .. } | Fedit { .. } | ConfAll { .. } | Retype { .. } => Any(&[Doc]),
             Order { .. }
             | Manual { .. }
@@ -838,7 +1026,7 @@ impl Cmd {
             Fapp { .. } | Ffund { .. } => Any(&[Fund]),
             RecS { .. } | Rec { .. } | Trail { .. } => Any(&[Record]),
             Dlv { .. } | Dlp { .. } => Any(&[Deliver]),
-            Board { .. } | Pay { .. } | Rev { .. } | Adj { .. } | Settle { .. } | Trust { .. } | PayGo { .. } | Rel { .. } => {
+            Board { .. } | Pay { .. } | Rev { .. } | Adj { .. } | Settle { .. } | LateRun {} | Trust { .. } | PayGo { .. } | Rel { .. } => {
                 Any(&[Perm::Pay])
             }
             Disb { .. } | EscNew { .. } => Any(&[Escrow]),
@@ -846,8 +1034,36 @@ impl Cmd {
             Cr { .. } | CrCls { .. } | CrAck { .. } | CrResp { .. } | CrExt { .. } => Any(&[Complaint]),
             PDisc { .. } | PItp {} | PUp { .. } => Any(&[Borrower]),
             Agent { .. } => Any(&[Partner]),
-            REd { .. } => Any(&[Admin, Rule]),
+            REd { .. } | AskOk { .. } | AskNo { .. } | FOk {} | FBack { .. } => Any(&[Admin, Rule]),
             ROk { .. } | RNo { .. } | RAll {} => Any(&[Rule]),
+            URole { .. }
+            | UEdit { .. }
+            | ULic { .. }
+            | ULicX { .. }
+            | UAway { .. }
+            | UMove { .. }
+            | UImport { .. }
+            | UReview {}
+            | CRole { .. }
+            | CRoleX { .. }
+            | FNew { .. }
+            | FDrop {}
+            | FStage { .. }
+            | FStageX { .. }
+            | FStep { .. }
+            | FStepX { .. }
+            | FMove { .. }
+            | FBuilt { .. }
+            | FSend { .. }
+            | ProdPut { .. }
+            | ProdX { .. }
+            | DReq { .. }
+            | Par { .. }
+            | PFee { .. }
+            | PAdj { .. }
+            | PCond { .. }
+            | PPick { .. }
+            | ParX { .. } => Any(&[Admin]),
             TNext {}
             | Org { .. }
             | Br { .. }
@@ -858,8 +1074,6 @@ impl Cmd {
             | Rperm { .. }
             | RoleD {}
             | Prod { .. }
-            | Wf { .. }
-            | Wfv { .. }
             | TplOk {}
             | Tpl { .. }
             | Hol { .. }

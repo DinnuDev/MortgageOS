@@ -34,23 +34,43 @@ pub struct Ratios {
     pub dti: Decimal,
     pub assets: Cents,
     pub costs: Cents,
+    pub fees: Vec<(String, Cents)>,
     pub down: Cents,
     pub ctc: Cents,
     pub residual: Cents,
     pub reserves: Decimal,
 }
 
-pub fn ratios(l: &Loan) -> Ratios {
+fn pct_of(v: Cents, p: Decimal) -> Cents {
+    money::round(Decimal::from(v) * p / dec!(100))
+}
+/// A year of tax or insurance when nobody has entered one.
+pub fn yearly_estimate(value: Cents, pct: Decimal) -> Cents {
+    pct_of(value, pct)
+}
+
+pub fn ratios(l: &Loan, t: &Tenant) -> Ratios {
+    let x = &t.params;
     let pi = payment(l.amount, l.rate, l.term);
     let (tax, ins) = (frac(l.tax_yr, 1, 12), frac(l.ins_yr, 1, 12));
     let ltv = percent(l.amount, if l.price > 0 { l.value.min(l.price) } else { l.value });
-    let mi =
-        if (l.product.contains("Conventional") && ltv > dec!(80)) || l.product.contains("FHA") { frac(l.amount, 55, 120_000) } else { 0 };
+    let rule = match product(t, &l.product).map(|p| p.mi.as_str()).unwrap_or_default() {
+        "" if l.product.contains("FHA") => "always",
+        "" if l.product.contains("Conventional") => "over80",
+        r => r,
+    };
+    let mi = if rule == "always" || (rule == "over80" && ltv > dec!(80)) { pct_of(l.amount, x.mi_pct / dec!(12)) } else { 0 };
     let inc: Cents = l.incomes.iter().filter(|i| i.used).map(|i| i.mo).sum();
     let deb: Cents = l.debts.iter().filter(|d| !d.omit).map(|d| d.mo).sum();
     let house = pi + tax + ins + l.hoa_mo + mi;
     let assets: Cents = l.assets.iter().map(|a| a.amt).sum();
-    let costs = frac(l.amount, 24, 1000);
+    let fees: Vec<(String, Cents)> = x
+        .fees
+        .iter()
+        .filter(|f| matches!(f.purpose.as_str(), "" | "all") || f.purpose == l.purpose.label())
+        .map(|f| (f.n.clone(), pct_of(l.amount, f.pct) + f.amt))
+        .collect();
+    let costs: Cents = fees.iter().map(|f| f.1).sum();
     let down = if l.purpose == Purpose::Purchase { l.price - l.amount } else { 0 };
     let ctc = (down + costs - l.earnest).max(0);
     Ratios {
@@ -67,6 +87,7 @@ pub fn ratios(l: &Loan) -> Ratios {
         dti: percent(house + deb, inc),
         assets,
         costs,
+        fees,
         down,
         ctc,
         residual: inc - house - deb,
@@ -80,14 +101,19 @@ pub fn product<'a>(t: &'a Tenant, name: &str) -> Option<&'a Product> {
 
 /// Check a loan against the tenant's own program settings. Not an agency AUS.
 pub fn program_check(l: &Loan, t: &Tenant, at: chrono::NaiveDate) -> Aus {
-    let c = ratios(l);
+    let c = ratios(l, t);
     let p = product(t, &l.product).cloned().or_else(|| products().into_iter().next()).unwrap_or_default();
     let f = |name: &str, have: String, want: String, ok| Finding { name: name.into(), have, want, ok };
     let f = vec![
         f("Total debt ratio", format!("{:.2}%", c.dti), format!("at most {}%", p.dti.normalize()), c.inc > 0 && c.dti <= p.dti),
         f("Loan to value", format!("{:.2}%", c.ltv), format!("at most {}%", p.ltv.normalize()), c.ltv <= p.ltv),
         f("Credit score", l.score.to_string(), format!("at least {}", p.fico), l.score >= p.fico),
-        f("Reserves", format!("{:.1} months", c.reserves), "at least 2 months".into(), c.reserves >= dec!(2)),
+        f(
+            "Reserves",
+            format!("{:.1} months", c.reserves),
+            format!("at least {} months", t.params.reserves.normalize()),
+            c.reserves >= t.params.reserves,
+        ),
     ];
     let ok = f.iter().all(|x| x.ok);
     Aus { at: Some(at), rec: if ok { "Mock: eligible" } else { "Mock: refer to underwriter" }.into(), f }
@@ -101,48 +127,17 @@ pub struct Quote {
 }
 
 pub fn quote(l: &Loan, t: &Tenant, days: i64, points: Decimal) -> Quote {
-    let c = ratios(l);
+    let c = ratios(l, t);
+    let find = |k: &str, hit: &dyn Fn(&Adjust) -> bool| t.params.adj.iter().find(|a| a.k == k && hit(a)).map(|a| a.add).unwrap_or_default();
+    let within = |k: &str, v: Decimal| find(k, &|a| v >= a.min && v <= a.max);
     let adj = vec![
         ("Base rate".into(), product(t, &l.product).map(|p| p.base).unwrap_or(l.rate)),
-        (
-            format!("Credit score {}", l.score),
-            if l.score >= 740 {
-                dec!(0)
-            } else if l.score >= 700 {
-                dec!(0.125)
-            } else {
-                dec!(0.375)
-            },
-        ),
-        (
-            format!("Loan to value {:.0}%", c.ltv),
-            if c.ltv > dec!(90) {
-                dec!(0.25)
-            } else if c.ltv > dec!(80) {
-                dec!(0.125)
-            } else {
-                dec!(0)
-            },
-        ),
-        (
-            "Occupancy".into(),
-            match l.occ.as_str() {
-                "Primary residence" => dec!(0),
-                "Investment" => dec!(0.75),
-                _ => dec!(0.375),
-            },
-        ),
-        (
-            format!("Lock period {days} days"),
-            if days > 45 {
-                dec!(0.125)
-            } else if days < 30 {
-                dec!(-0.125)
-            } else {
-                dec!(0)
-            },
-        ),
-        (format!("Points {}", points.normalize()), dec!(-0.25) * points),
+        (format!("Credit score {}", l.score), within("score", l.score.into())),
+        // Loan to value isn't a whole number, so a band starts just above its lower end.
+        (format!("Loan to value {:.0}%", c.ltv), find("ltv", &|a| c.ltv > a.min && c.ltv <= a.max)),
+        ("Occupancy".into(), find("occ", &|a| a.occ == l.occ)),
+        (format!("Lock period {days} days"), within("lock", days.into())),
+        (format!("Points {}", points.normalize()), -t.params.point * points),
     ];
     let rate = adj.iter().map(|a| a.1).sum::<Decimal>().round_dp(3);
     Quote { pi: payment(l.amount, rate, l.term), adj, rate }
@@ -169,9 +164,10 @@ mod tests {
             term: 360,
             ..Default::default()
         };
-        assert_eq!(ratios(&l).mi, 0);
+        let t = Tenant::default();
+        assert_eq!(ratios(&l, &t).mi, 0);
         l.amount += 1;
-        assert!(ratios(&l).mi > 0);
+        assert!(ratios(&l, &t).mi > 0);
     }
     #[test]
     fn no_income_never_passes() {

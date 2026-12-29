@@ -312,6 +312,8 @@ fn a_loan_goes_from_application_to_payoff() {
     w.x("tClear", json!({ "id": i, "x": "E1", "reason": "release recorded" }));
     w.act("u-lo");
     w.x("lockReq", json!({ "id": i, "days": "30", "pts": "0" }));
+    assert_eq!(w.no("lockOk", json!({ "id": i }))["need"], "lock.confirm");
+    w.act("u-fund");
     w.x("lockOk", json!({ "id": i }));
     // a hold beats everything
     w.act("u-uw");
@@ -344,6 +346,10 @@ fn a_loan_goes_from_application_to_payoff() {
     // two people for the wire, even if one holds both permissions
     w.act("u-admin");
     w.x("rperm", json!({ "r": "closer", "k": "fund", "v": true }));
+    let ask = w.snap()["tenants"][0]["asks"][0]["id"].clone();
+    assert_eq!(w.no("askOk", json!({ "id": ask }))["error"], "Someone else must approve this.");
+    w.act("u-comp");
+    w.x("askOk", json!({ "id": ask }));
     w.act("u-close");
     w.no("fapp", json!({ "id": i }));
     w.x("cb", json!({ "id": i, "reason": "called the known number" }));
@@ -425,13 +431,15 @@ fn a_new_organization_goes_live_only_when_both_sides_sign() {
     w.x("secu", json!({ "mfa": "Required for everyone", "session": "30", "issuer": "", "client": "" }));
     w.x("ret", json!({ "loan": "7", "serv": "7", "comms": "3", "audit": "7" }));
     let rule = w.snap()["rules"][0]["id"].clone();
-    w.x("rEd", json!({ "id": rule, "param": "2", "eff": "2027-01-01", "why": "stricter policy" }));
+    w.x("rEd", json!({ "id": rule, "param": "2", "eff": "2099-01-01", "why": "stricter policy" }));
     assert_eq!(w.no("rOk", json!({ "id": rule }))["need"], "rule");
     w.act(&ids[0]);
     w.no("newLead", json!({ "name": "A", "phone": "", "purpose": "Purchase", "value": "300000", "src": "Web form" }));
     w.act(&ids[1]);
     w.x("rAll", json!({}));
-    assert_eq!(w.snap()["rules"][0]["param"], 2);
+    // Approved today for a later date: the old value holds until then.
+    let r = w.snap()["rules"][0].clone();
+    assert_eq!((&r["param"], &r["later"]["param"]), (&json!(3), &json!(2)));
     w.x("rEd", json!({ "id": rule, "param": "3", "eff": "2027-01-01", "why": "back again" }));
     w.no("rOk", json!({ "id": rule }));
     w.x("rNo", json!({ "id": rule }));
@@ -445,4 +453,171 @@ fn a_new_organization_goes_live_only_when_both_sides_sign() {
     w.act("u-op");
     w.x("tSt", json!({ "id": t, "s": "suspended", "reason": "requested" }));
     assert_eq!(w.call("actAs", json!({ "id": ada }))["ok"], false);
+}
+
+/// A complete application, with a few fields replaced.
+fn draft(over: Value) -> Value {
+    let mut d = json!({ "name": "Robin Fixture", "email": "r@example.com", "purpose": "Purchase", "occ": "Primary residence", "ptype": "Single family", "addr": "1 Demo Way", "city": "Testville", "state": "TX", "zip": "00001", "value": "400000", "amount": "300000", "product": "Conventional 30-year", "score": "750", "emp": "Specimen Co", "inc": "9000", "ass": "130000", "card": "0", "d1": "Yes", "d2": "No", "d3": "No", "consent": "1" });
+    for (k, v) in over.as_object().unwrap() {
+        d[k] = v.clone();
+    }
+    json!({ "draft": d })
+}
+fn gone(r: &Value) -> String {
+    r["go"].as_str().unwrap().trim_start_matches("loan-").to_string()
+}
+
+#[test]
+fn a_designed_flow_drives_new_loans_and_leaves_old_ones_alone() {
+    let mut w = W::sample();
+    w.act("u-lo");
+    let old = gone(&w.x("submitApp", draft(json!({}))));
+    w.act("u-admin");
+    w.no("fStage", json!({ "title": "Early", "after": "0" }));
+    w.x("fNew", json!({}));
+    let s = w.x("fStage", json!({ "title": "Manager review", "after": "0" }));
+    let st = s["snapshot"]["tenants"][0]["draft"]["stages"][0]["id"].as_str().unwrap().to_string();
+    let step = |at: &str, title: &str, min: &str| json!({ "at": at, "title": title, "role": "lo", "days": "2", "purpose": "Purchase", "products": [], "states": ["TX"], "min": min, "max": "" });
+    assert!(w.no("fSend", json!({ "note": "bigger loans get a review" }))["error"].as_str().unwrap().contains("Manager review"));
+    w.x("fStep", step(&st, "Manager signs off", "250000"));
+    w.x("fStep", step("0", "Call the borrower", ""));
+    assert!(w.no("fBuilt", json!({ "k": "cd", "role": "closer", "days": "1" }))["error"].as_str().unwrap().contains("can’t be left out"));
+    w.x("fBuilt", json!({ "k": "appr", "role": "processor", "days": "4" }));
+    let path = w.ok(
+        "preview",
+        json!({ "kind": "flow", "args": { "v": "draft", "purpose": "Purchase", "state": "TX", "amount": "300000", "product": "" } }),
+    )["value"]
+        .clone();
+    assert_eq!((&path[1]["name"], &path[1]["own"]), (&json!("Manager review"), &json!(true)));
+    assert!(!path.to_string().contains("Appraisal"), "both appraisal steps are left out together");
+    w.x("fSend", json!({ "note": "bigger loans get a review" }));
+    w.no("fStep", step("0", "Too late", ""));
+    assert!(w.no("fOk", json!({}))["error"].as_str().unwrap().contains("Someone other"));
+    w.act("u-comp");
+    w.x("fOk", json!({}));
+
+    w.act("u-lo");
+    let (big, small) = (gone(&w.x("submitApp", draft(json!({})))), gone(&w.x("submitApp", draft(json!({ "amount": "200000" })))));
+    assert_eq!((w.loan(&old)["flow"].as_i64(), w.loan(&big)["flow"].as_i64()), (Some(0), Some(1)));
+    assert_eq!((&w.loan(&small)["x"]["next"], &w.loan(&big)["x"]["next"]), (&json!("Processing"), &json!("Manager review")));
+    let i = big.as_str();
+    w.x("disc", json!({ "id": i, "k": "LE", "m": "E-sign" }));
+    w.x("discRecv", json!({ "id": i, "k": "LE" }));
+    w.x("itp", json!({ "id": i, "reason": "by phone" }));
+    assert_eq!(w.no("advance", json!({ "id": i }))["error"], "1 thing left before this loan can move.");
+    let key = |w: &mut W| w.loan(i)["x"]["gates"].as_array().unwrap().iter().find(|g| g["own"] == true).unwrap()["k"].clone();
+    let k = key(&mut w);
+    w.act("u-proc");
+    assert!(w.no("stepDone", json!({ "id": i, "s": k, "reason": "called them" }))["error"].as_str().unwrap().contains("loan officer"));
+    w.act("u-lo");
+    w.x("stepDone", json!({ "id": i, "s": k, "reason": "called them" }));
+    w.x("advance", json!({ "id": i }));
+    let l = w.loan(i);
+    assert_eq!((&l["stage"], &l["x"]["place"]), (&json!(0), &json!("Manager review")));
+    assert!(w.snap()["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["ref"] == i && t["title"] == "Manager signs off" && t["done"].is_null()));
+    w.no("advance", json!({ "id": i }));
+    let k = key(&mut w);
+    w.x("stepDone", json!({ "id": i, "s": k, "reason": "manager agreed" }));
+    w.x("advance", json!({ "id": i }));
+    assert_eq!(w.loan(i)["x"]["place"], "Processing");
+    w.x("sendBack", json!({ "id": i, "reason": "wrong property" }));
+    assert_eq!(w.loan(i)["x"]["place"], "Application");
+}
+
+#[test]
+fn authority_needs_a_second_person_and_scope_hides_other_loans() {
+    let mut w = W::sample();
+    w.act("u-admin");
+    // An administrator can't quietly give themselves the power to fund.
+    w.x("rperm", json!({ "r": "admin", "k": "fund", "v": true }));
+    assert!(!w.snap()["can"].as_array().unwrap().contains(&json!("fund")));
+    let s = w.x("cRole", json!({ "title": "Junior processor", "base": "processor", "perms": ["doc", "order"] }))["snapshot"].clone();
+    let role = s["tenants"][0]["custom"][0]["id"].clone();
+    w.x("uRole", json!({ "id": "u-proc", "role": "processor", "custom": role }));
+    assert_eq!(w.act("u-proc")["can"].as_array().unwrap().len(), 2);
+    assert_eq!(w.no("advance", json!({ "id": "AF1042" }))["need"], "advance");
+    w.act("u-admin");
+    w.no("cRoleX", json!({ "id": role }));
+    w.x("uRole", json!({ "id": "u-proc", "role": "processor", "extra": "underwriter" }));
+    assert_eq!(w.act("u-proc")["can"].as_array().unwrap().len(), 2, "underwriting power waits for approval");
+    let ask = find_title(&w.snap(), "Processor and Underwriter");
+    w.act("u-comp");
+    w.x("askOk", json!({ "id": ask }));
+    assert!(w.act("u-proc")["can"].as_array().unwrap().contains(&json!("decide")));
+    // Someone limited to their own branch.
+    w.act("u-admin");
+    let edit = |id: &str, scope: &str, limit: &str| json!({ "id": id, "name": "Someone Else", "email": format!("{id}@example.com"), "phone": "", "branch": "Mountain", "nmls": "", "scope": scope, "limit": limit });
+    w.x("uEdit", edit("u-proc", "branch", ""));
+    let s = w.act("u-proc");
+    assert!(s["loans"].as_array().unwrap().is_empty() && s["docs"].as_array().unwrap().is_empty());
+    assert!(!s["notes"].to_string().contains("AF1042") && !s["audit"].to_string().contains("AF1042"));
+    w.no("note", json!({ "id": "AF1042", "x": "hello" }));
+    assert_eq!(w.ok("openRecord", json!({ "kind": "loans", "id": "AF1042" }))["value"]["found"], false);
+    w.act("u-admin");
+    assert_eq!(w.snap()["loans"].as_array().unwrap().iter().filter(|l| l["id"] == "AF1042").count(), 1, "hiding never deletes");
+    // An approval limit.
+    let id = w.snap()["loans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["stage"] == 2 && l["closed"].is_null() && l["holds"].as_array().unwrap().iter().all(|h| !h["released"].is_null()))
+        .unwrap()["id"]
+        .clone();
+    w.x("uEdit", edit("u-uw", "all", "1000"));
+    w.act("u-uw");
+    w.x("aus", json!({ "id": id }));
+    assert!(w.no("dec", json!({ "id": id, "type": "Approved", "note": "looks fine" }))["error"]
+        .as_str()
+        .unwrap()
+        .contains("approval limit"));
+}
+fn find_title(s: &Value, part: &str) -> Value {
+    s["tenants"][0]["asks"].as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().contains(part)).unwrap()["id"].clone()
+}
+
+#[test]
+fn parameters_change_what_happens() {
+    let mut w = W::sample();
+    w.act("u-lo");
+    assert!(w.no("submitApp", draft(json!({ "state": "HI" })))["error"].as_str().unwrap().contains("isn’t licensed"));
+    w.act("u-admin");
+    w.x("prodPut", json!({ "title": "Texas starter", "ltv": "97", "dti": "50", "fico": "600", "base": "6", "term": "360", "min": "100,000", "max": "350,000", "states": ["TX"], "purpose": "Purchase", "mi": "none" }));
+    w.x(
+        "par",
+        json!({ "prefix": "zz", "taxPct": "2", "insPct": "0.42", "miPct": "0.55", "reserves": "2", "point": "0.25", "lockTwo": "1" }),
+    );
+    w.x("pFee", json!({ "title": "Doc prep", "pct": "0", "amt": "500", "purpose": "all" }));
+    w.x("pPick", json!({ "k": "docs", "v": "Gift letter" }));
+    w.x("dReq", json!({ "kind": "Gift letter", "applies": "all", "product": "Texas starter" }));
+    w.no("pAdj", json!({ "k": "score", "min": "710", "max": "720", "add": "0.5" }));
+    w.x("uLic", json!({ "id": "u-lo", "state": "CO", "no": "TEST-1", "exp": "2099-01-01" }));
+    w.act("u-lo");
+    let new = |o: Value| draft(json!({ "product": "Texas starter", "amount": o["amount"], "state": o["state"] }));
+    assert!(w.no("submitApp", new(json!({ "amount": "300000", "state": "TX" })))["error"].as_str().unwrap().contains("no current license"));
+    w.act("u-admin");
+    w.x("uLic", json!({ "id": "u-lo", "state": "TX", "no": "TEST-2", "exp": "2099-01-01" }));
+    w.act("u-lo");
+    assert!(w.no("submitApp", new(json!({ "amount": "360000", "state": "TX" })))["error"].as_str().unwrap().contains("350,000"));
+    assert!(w.no("submitApp", new(json!({ "amount": "300000", "state": "CO" })))["error"].as_str().unwrap().contains("isn’t offered"));
+    let id = gone(&w.x("submitApp", new(json!({ "amount": "300000", "state": "TX" }))));
+    let l = w.loan(&id);
+    assert!(id.starts_with("ZZ"));
+    assert_eq!((l["taxYr"].as_i64(), l["x"]["calc"]["costs"].as_i64()), (Some(800_000), Some(720_000 + 50_000)));
+    assert!(l["x"]["missing"].as_array().unwrap().contains(&json!("Gift letter")));
+}
+
+#[test]
+fn late_fees_post_once_per_missed_payment() {
+    let mut w = W::sample();
+    w.act("u-serv");
+    let fees = |s: &Value| s["accts"].as_array().unwrap().iter().map(|a| a["x"]["bal"]["feer"].as_i64().unwrap()).sum::<i64>();
+    let before = fees(&w.snap());
+    let a = fees(&w.x("lateRun", json!({}))["snapshot"]);
+    let b = fees(&w.x("lateRun", json!({}))["snapshot"]);
+    assert!(a > before && a == b);
+    assert!(w.snap()["accts"].as_array().unwrap().iter().all(|a| a["x"]["problems"].as_array().unwrap().is_empty()));
 }

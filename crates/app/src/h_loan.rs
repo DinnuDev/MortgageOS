@@ -2,10 +2,12 @@
 use crate::cmd::{Cmd, Draft};
 use crate::cx::*;
 use crate::error::{refuse, AppError, Res};
+use crate::h_setup::known_doc;
 use crate::store::JobKind;
 use mortgage_domain::access::Role;
 use mortgage_domain::calc;
 use mortgage_domain::calendar::{self as cal, add_months, diff, first_of_month, fmt, fmt_long};
+use mortgage_domain::flow;
 use mortgage_domain::gates::{self, Stop};
 use mortgage_domain::ledger::{cr, dr};
 use mortgage_domain::model::*;
@@ -79,6 +81,7 @@ pub fn read_fields(l: &Loan, kind: &str, today: NaiveDate, ok: bool) -> Vec<Fiel
         }
         "Appraisal" => vec![f("address", "Property address", l.addr.clone(), 1, 97), f("valuev", "Opinion of value", usd(l.value), 1, 97)],
         "Hazard insurance" => vec![f("ins", "Insured", n(), 1, 97), f("prem", "Yearly premium", usd(l.ins_yr), 1, 97)],
+        k if k != "Other" => vec![f("desc", "Received", k.into(), 1, 90)],
         _ => vec![Field { status: FieldStatus::Review, ..f("desc", "Description", "Needs a document type".into(), 1, 40) }],
     }
 }
@@ -145,15 +148,8 @@ pub fn commitment(l: &Loan, today: NaiveDate, open: bool) -> Title {
         exc,
     }
 }
-pub fn standard_conditions() -> Vec<Condition> {
-    [
-        (CondCat::PriorToDocs, "Updated pay stub dated within 30 days of closing"),
-        (CondCat::PriorToDocs, "Source of the largest deposit on the bank statement"),
-        (CondCat::PriorToFunding, "Verbal verification of employment within 10 days of closing"),
-        (CondCat::AtClosing, "Borrower signs final application"),
-    ]
-    .map(|(cat, t)| Condition { id: uid("C"), cat, text: t.into(), ..Default::default() })
-    .to_vec()
+pub fn standard_conditions(p: &Params) -> Vec<Condition> {
+    p.conds.iter().map(|c| Condition { id: uid("C"), cat: c.cat, text: c.text.clone(), ..Default::default() }).collect()
 }
 pub fn trailing() -> Vec<Trailing> {
     ["Recorded deed of trust", "Final title policy"].map(|n| Trailing { n: n.into(), rec: None }).to_vec()
@@ -191,6 +187,15 @@ fn submit(cx: &mut Cx, d: Draft) -> Res<()> {
     let opt = |s: &str| if s.trim().is_empty() { Ok(0) } else { cents(s) };
     let (inc, inc2, debts, assets) = (pos(&d.inc)?, opt(&d.inc2)?, opt(&d.card)?, opt(&d.ass)?);
     let (tax, ins, hoa) = (opt(&d.tax)?, opt(&d.ins)?, opt(&d.hoa)?);
+    let states = &cx.d.tenant.states;
+    if !states.contains(&d.state) {
+        return refuse(format!("This organization isn’t licensed in {}.", d.state));
+    }
+    let lic = cx.me.lics.iter().find(|x| x.state == d.state);
+    let must = cx.me.role() == Role::Lo && (cx.d.tenant.params.lic_need || !cx.me.lics.is_empty());
+    if must && !lic.is_some_and(|x| x.exp.is_some_and(|e| e >= cx.today)) {
+        return refuse(format!("You have no current license for {}. An administrator can add it.", d.state));
+    }
     let p =
         cx.d.tenant
             .products
@@ -198,8 +203,32 @@ fn submit(cx: &mut Cx, d: Draft) -> Res<()> {
             .find(|p| p.on && p.n == d.product)
             .cloned()
             .ok_or_else(|| AppError::Refused("Choose a product this tenant offers.".into()))?;
-    let pre = if cx.d.tenant.id == "alder" { "AF".to_string() } else { cx.d.tenant.id.chars().take(2).collect::<String>().to_uppercase() };
-    let n = cx.d.loans.iter().filter_map(|l| l.id.get(2..)?.parse::<u32>().ok()).max().unwrap_or(1000).max(1000) + 1;
+    if !matches!(p.purpose.as_str(), "" | "all") && p.purpose != d.purpose.label() {
+        return refuse(format!("{} is for {} loans only.", p.n, p.purpose.to_lowercase()));
+    }
+    if !p.states.is_empty() && !p.states.contains(&d.state) {
+        return refuse(format!("{} isn’t offered in {}.", p.n, d.state));
+    }
+    if amt < p.min || (p.max > 0 && amt > p.max) {
+        let most = if p.max > 0 { format!(" to {}", usd0(p.max)) } else { " and up".into() };
+        return refuse(format!("{} is for loans of {}{most}.", p.n, usd0(p.min)));
+    }
+    let x = cx.d.tenant.params.clone();
+    let pre = if !x.prefix.is_empty() {
+        x.prefix.clone()
+    } else if cx.d.tenant.id == "alder" {
+        "AF".to_string()
+    } else {
+        cx.d.tenant.id.chars().take(2).collect::<String>().to_uppercase()
+    };
+    let n =
+        cx.d.loans
+            .iter()
+            .filter_map(|l| l.id.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
+            .max()
+            .unwrap_or(1000)
+            .max(1000)
+            + 1;
     let id = format!("{pre}{n}");
     let mut incomes = vec![Income { kind: "Base salary".into(), emp: d.emp.clone(), mo: inc, used: true }];
     if inc2 > 0 {
@@ -223,8 +252,8 @@ fn submit(cx: &mut Cx, d: Draft) -> Res<()> {
         amount: amt,
         rate: p.base,
         term: p.term,
-        tax_yr: if tax > 0 { tax } else { frac(v, 118, 10_000) },
-        ins_yr: if ins > 0 { ins } else { frac(v, 42, 10_000) },
+        tax_yr: if tax > 0 { tax } else { calc::yearly_estimate(v, x.tax_pct) },
+        ins_yr: if ins > 0 { ins } else { calc::yearly_estimate(v, x.ins_pct) },
         hoa_mo: hoa,
         score: d.score.trim().parse().unwrap_or(0),
         applied: cx.today,
@@ -238,6 +267,8 @@ fn submit(cx: &mut Cx, d: Draft) -> Res<()> {
         assets: vec![Asset { n: "Stated accounts".into(), amt: assets }],
         decl: Declarations { primary: d.d1, bk: d.d2.clone(), suit: d.d3 },
         consent: true,
+        flow: cx.d.tenant.flows.last().map(|f| f.v).unwrap_or(0),
+        branch: cx.me.branch.clone(),
         ..Default::default()
     };
     let (name, purpose) = (l.name.clone(), l.purpose.label());
@@ -416,15 +447,56 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
                     Stop::Missing(n) => format!("{} left before this loan can move.", plural(n, "thing")),
                 });
             }
+            let p = pol.get();
             let l = cx.loan(&id)?;
-            l.stage += 1;
-            if l.stage == 6 {
+            let from = flow::name(l.stage, l.sub.as_deref(), p.flow(l));
+            let (s, sub) = gates::next(l, &p);
+            if s == 6 && l.stage == 5 {
                 l.post.trailing = trailing();
             }
-            let (s, name) = (l.stage as usize, l.name.clone());
-            cx.audit("Stage changed", &id, format!("{} to {}", STAGES[s - 1], STAGES[s]));
-            cx.notify(format!("{name} moved to {}", STAGES[s].to_lowercase()), format!("loan-{id}"));
-            cx.say(format!("Moved to {}. New tasks are assigned.", STAGES[s].to_lowercase()));
+            (l.stage, l.sub) = (s, sub);
+            let (to, name) = (flow::name(s, l.sub.as_deref(), p.flow(l)), l.name.clone());
+            cx.audit("Stage changed", &id, format!("{from} to {to}"));
+            cx.notify(format!("{name} moved to {}", to.to_lowercase()), format!("loan-{id}"));
+            cx.say(format!("Moved to {}. New tasks are assigned.", to.to_lowercase()));
+        }
+        SendBack { id, reason } => {
+            let r = why(&reason)?.to_string();
+            let pol = cx.pol.clone();
+            let p = pol.get();
+            let l = cx.live(&id)?;
+            let from = flow::name(l.stage, l.sub.as_deref(), p.flow(l));
+            if l.sub.is_none() {
+                if l.stage == 0 || l.stage > 4 {
+                    return refuse("A loan can go back until its closing starts.");
+                }
+                l.stage -= 1;
+            } else if l.stage > 4 {
+                return refuse("A loan can go back until its closing starts.");
+            }
+            l.sub = None;
+            // Anything decided on the old facts is decided again.
+            if l.stage <= 2 {
+                l.decision = None;
+                l.aus = None;
+            }
+            let (to, name) = (flow::name(l.stage, None, None), l.name.clone());
+            cx.audit("Sent back a stage", &id, format!("{from} to {to}: {r}"));
+            cx.notify(format!("{name} went back to {}", to.to_lowercase()), format!("loan-{id}"));
+            cx.say(format!("Back in {}.", to.to_lowercase()));
+        }
+        StepDone { id, s, reason } => {
+            let r = why(&reason)?.to_string();
+            let g = gates::current(cx.file(&id)?, &cx.pol.get()).into_iter().find(|g| g.own && g.k == s).ok_or(AppError::NotFound)?;
+            if !cx.me.has(g.role) {
+                return refuse(format!("This step belongs to the {}.", g.role.label().to_lowercase()));
+            }
+            if g.ok {
+                return refuse("This step is already done.");
+            }
+            let m = cx.mark(&r);
+            cx.live(&id)?.steps.insert(s.trim_start_matches("c.").into(), m);
+            cx.audit("Step completed", &id, format!("{}: {r}", g.label));
         }
         Withdraw { id, reason } => {
             let r = why(&reason)?;
@@ -484,9 +556,13 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
                 return refuse("The loan amount is more than the value.");
             }
             text(&addr, "the property address")?;
+            let states = cx.d.tenant.states.clone();
             let l = cx.live(&id)?;
             if l.stage >= 5 {
                 return refuse("The closing package is out, so this is locked.");
+            }
+            if state != l.state && !states.contains(&state) {
+                return refuse(format!("This organization isn’t licensed in {state}."));
             }
             let ch = a != l.amount || v != l.value;
             l.email = email;
@@ -551,6 +627,7 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             );
             let t = cx.d.tenant.clone();
             let e = cx.ev("");
+            let req = cx.me.id.clone();
             let l = cx.live(&id)?;
             if l.stage > 5 {
                 return refuse("This loan has funded.");
@@ -564,6 +641,7 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
                 rate: r,
                 days,
                 by: me,
+                req,
                 log: vec![Event { x: format!("Requested {r:.3}%"), ..e }],
                 ..Default::default()
             };
@@ -571,9 +649,13 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
         }
         LockOk { id } => {
             let e = cx.ev("");
+            let (u, two) = (cx.me.id.clone(), cx.d.tenant.params.lock_two);
             let l = cx.live(&id)?;
             if l.lock.status != LockStatus::Requested {
                 return refuse("There is no lock request to confirm.");
+            }
+            if two && l.lock.req == u {
+                return refuse("Someone other than the requester must confirm this lock.");
             }
             let x = cal::add(today, l.lock.days);
             l.lock.status = LockStatus::Locked;
@@ -610,14 +692,15 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             if m.is_empty() {
                 return refuse("Nothing is missing.");
             }
-            let g = cx.msg(&format!("Please upload: {m}."));
+            let l = cx.live(&id)?.clone();
+            let g = cx.msg(&cx.letter("Missing documents request", &l, &format!("Please upload: {m}.")));
             cx.live(&id)?.msgs.insert(0, g);
             cx.audit("Documents requested", &id, m);
             cx.say("Request sent to the borrower portal.");
         }
         Ingest { id, types, names } => {
             cx.live(&id)?;
-            if types.is_empty() || types.len() > 50 || types.iter().any(|t| rf::doc_pages(t).is_none()) {
+            if types.is_empty() || types.len() > 50 || types.iter().any(|k| !known_doc(&cx.d.tenant, k)) {
                 return refuse("Choose between 1 and 50 documents.");
             }
             cx.job(JobKind::Ingest { loan: id, types, names, by: me });
@@ -691,7 +774,10 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             cx.audit("Fields confirmed", &l, k);
         }
         Retype { l, d, v } => {
-            let pages = rf::doc_pages(&v).ok_or(AppError::NotFound)?;
+            if !known_doc(&cx.d.tenant, &v) {
+                return Err(AppError::NotFound);
+            }
+            let pages = rf::doc_pages(&v).unwrap_or(1);
             let ln = cx.live(&l)?.clone();
             let x = cx.d.docs.iter_mut().find(|x| x.id == d && x.loan == l).ok_or(AppError::NotFound)?;
             x.kind = v.clone();
@@ -915,7 +1001,7 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             let id = on.split(' ').next().unwrap_or_default().to_string();
             let (loan, acct, who) = if let Some(l) = cx.d.loans.iter().find(|l| l.id == id) {
                 (Some(id), None, l.name.clone())
-            } else if let Some(a) = cx.d.accts.iter().find(|a| a.id == id && cx.me.role().sees_servicing()) {
+            } else if let Some(a) = cx.d.accts.iter().find(|a| a.id == id && cx.me.sees_servicing()) {
                 (None, Some(id), a.name.clone())
             } else {
                 return Err(AppError::NotFound);
@@ -1004,8 +1090,8 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             l.aus = Some(a);
             cx.audit("Underwriting run", &id, rec);
         }
-        Dec { id, kind, note, std } => {
-            let n = note.trim().to_string();
+        Dec { id, kind, note, std, principal } => {
+            let n = [principal.trim(), note.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(". ");
             if n.chars().count() < 6 {
                 return refuse("Give the reasons.");
             }
@@ -1013,6 +1099,7 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
                 return Err(AppError::NotFound);
             }
             let pol = cx.pol.clone();
+            let (x, u) = (cx.d.tenant.params.clone(), cx.me.clone());
             let l = cx.live(&id)?;
             if l.stage != 2 {
                 return refuse("Decisions are made in underwriting.");
@@ -1021,11 +1108,14 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
                 return refuse("A hold stops this loan.");
             }
             if kind == "Approved" {
+                if u.over_limit(l.amount) {
+                    return refuse(format!("Your approval limit is {}. Ask someone with a higher limit.", usd0(u.limit)));
+                }
                 if l.aus.is_none() {
                     return refuse("Run underwriting before approving.");
                 }
                 if std.is_some() && l.conds.is_empty() {
-                    l.conds = standard_conditions();
+                    l.conds = standard_conditions(&x);
                 }
             }
             l.decision = Some(Decision { kind: kind.clone(), at: Some(today), by: me, note: n.clone() });
@@ -1104,6 +1194,7 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             }
             let recv = mail.then(|| cx.pol.get().specific(today, "mail"));
             let l = cx.loan(&id)?;
+            let copy = l.clone();
             let v = l.disc.iter().filter(|d| d.kind == k).count() as u32 + 1;
             if w.is_some() {
                 l.recheck = None;
@@ -1117,6 +1208,8 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
                 received: recv,
                 why: w,
             });
+            let m = cx.msg(&cx.letter(&format!("{} cover", k.label()), &copy, ""));
+            cx.live(&id)?.msgs.insert(0, m);
             cx.audit(format!("{} sent", k.label()), &id, format!("{}, version {v}", if mail { "Mail" } else { "E-sign" }));
             cx.say(match recv {
                 Some(r) => format!("Mailed. Treated as received {}.", fmt(r)),
@@ -1150,6 +1243,9 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             for t in cx.d.tasks.iter_mut().filter(|t| t.reference == id && t.done.is_none()) {
                 t.done = Some(now.clone());
             }
+            let copy = cx.loan(&id)?.clone();
+            let m = cx.msg(&cx.letter("Adverse action notice", &copy, &format!("Principal reasons: {n}")));
+            cx.loan(&id)?.msgs.insert(0, m);
             cx.audit("Adverse action notice sent", &id, n);
         }
 
@@ -1211,8 +1307,11 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
         Fapp { id } => {
             before_funding(cx, &id)?;
             let m = cx.mark("");
-            let u = cx.me.id.clone();
+            let (u, w) = (cx.me.id.clone(), cx.me.clone());
             let l = cx.live(&id)?;
+            if w.over_limit(l.amount) {
+                return refuse(format!("Your approval limit is {}. Ask someone with a higher limit.", usd0(w.limit)));
+            }
             let Some(c) = &l.funding.callback else { return refuse("Verify the wire instructions by callback first.") };
             if c.by == u {
                 return refuse("The person who made the callback can’t also authorize.");
@@ -1278,9 +1377,11 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
             }
         }
         Dlv { id } => {
+            let pol = cx.pol.clone();
             let l = cx.live(&id)?;
             stage(l, 7, "Delivery")?;
-            if l.post.qc.as_deref() != Some("Pass") {
+            let need_qc = !pol.get().flow(l).is_some_and(|f| f.off("qc"));
+            if need_qc && l.post.qc.as_deref() != Some("Pass") {
                 return refuse("Delivery opens when the quality review passes.");
             }
             if l.on_hold() {
@@ -1360,7 +1461,7 @@ pub fn run(cx: &mut Cx, cmd: Cmd) -> Res<()> {
         PUp { ty } => {
             let id = own(cx)?;
             cx.live(&id)?;
-            if rf::doc_pages(&ty).is_none() {
+            if !known_doc(&cx.d.tenant, &ty) {
                 return Err(AppError::NotFound);
             }
             cx.job(JobKind::Ingest { loan: id, types: vec![ty], names: vec![], by: "Borrower portal".into() });
@@ -1409,7 +1510,7 @@ fn before_funding(cx: &mut Cx, id: &str) -> Res<()> {
     let pol = cx.pol.clone();
     let o: Vec<_> = gates::blocking(cx.file(id)?, &pol.get())
         .into_iter()
-        .filter(|g| !matches!(g.k, "cb" | "fa" | "fd"))
+        .filter(|g| !matches!(g.k.as_str(), "cb" | "fa" | "fd"))
         .map(|g| g.label.to_lowercase())
         .collect();
     if o.is_empty() {

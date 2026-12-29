@@ -54,7 +54,7 @@ pub fn doc_pages(kind: &str) -> Option<u32> {
 }
 pub fn doc_reqs() -> Vec<DocReq> {
     [("Pay stub", "all"), ("W-2", "all"), ("Bank statement", "all"), ("Photo ID", "all"), ("Purchase contract", "Purchase")]
-        .map(|(k, a)| DocReq { kind: k.into(), applies: a.into() })
+        .map(|(k, a)| DocReq { kind: k.into(), applies: a.into(), ..Default::default() })
         .to_vec()
 }
 pub fn federal_holidays() -> Vec<Holiday> {
@@ -77,7 +77,7 @@ pub fn federal_holidays() -> Vec<Holiday> {
     .collect()
 }
 pub fn products() -> Vec<Product> {
-    let p = |n: &str, ltv, dti, fico, term, base| Product { n: n.into(), on: true, ltv, dti, fico, term, base };
+    let p = |n: &str, ltv, dti, fico, term, base| Product { n: n.into(), on: true, ltv, dti, fico, term, base, ..Default::default() };
     vec![
         p("Conventional 30-year", dec!(95), dec!(45), 620, 360, dec!(6.5)),
         p("Conventional 15-year", dec!(90), dec!(45), 620, 180, dec!(5.875)),
@@ -91,6 +91,8 @@ pub fn rules() -> Vec<Rule> {
     let (open, spec) = ("business days (tenant open days)", "business days (all but Sundays and legal holidays)");
     [
         ("le.days", "Loan Estimate: deliver within", "business days (tenant open days) of application", 3, "12 CFR 1026.19(e)", "1026/19/"),
+        ("le.wait", "Loan Estimate: sent before consummation by", spec, 7, "12 CFR 1026.19(e)", "1026/19/"),
+        ("le.rev", "Revised Loan Estimate: received before consummation by", spec, 4, "12 CFR 1026.19(e)", "1026/19/"),
         ("cd.wait", "Closing Disclosure: received before consummation by", spec, 3, "12 CFR 1026.19(f)", "1026/19/"),
         ("mail", "Mailed disclosure: treated as received after", spec, 3, "12 CFR 1026.19(e), (f)", "1026/19/"),
         ("rescission", "Right to rescind lasts", spec, 3, "12 CFR 1026.23", "1026/23/"),
@@ -120,20 +122,6 @@ pub fn rules() -> Vec<Rule> {
         owner: "Compliance and legal".into(),
         ..Default::default()
     })
-    .collect()
-}
-pub fn workflows() -> Vec<Workflow> {
-    [
-        ("purchase", "Purchase loan", 4, "Purpose is purchase", 32),
-        ("refi", "Refinance loan", 3, "Purpose is refinance", 28),
-        ("cure", "Title curative", 2, "Curative exception opens", 10),
-        ("bk", "Bankruptcy match review", 2, "Potential match arrives", 3),
-        ("death", "Deceased borrower and successor", 1, "Death reported", 20),
-        ("noe", "Error and information requests", 3, "Written request received", 30),
-        ("lossmit", "Loss mitigation", 2, "Application received", 30),
-    ]
-    .iter()
-    .map(|&(k, n, v, a, sla)| Workflow { k: k.into(), n: n.into(), v, on: true, applies: a.into(), sla })
     .collect()
 }
 pub fn templates() -> Vec<Template> {

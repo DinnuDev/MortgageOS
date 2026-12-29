@@ -17,7 +17,7 @@ The newest Windows (`.exe`), macOS (`.dmg`) and Linux (`.deb`, `.AppImage`) inst
 | `src-tauri` | The desktop shell. One window and one command, `call`. |
 | `ui` | The screens. They show what the core sends and hold no lending logic. |
 | `crates/devserver` | Serves the screens to a normal browser for tests. Never shipped. |
-| `tests/ui` | Browser tests: every page at three widths, and one loan from application to payoff. |
+| `tests/ui` | Browser tests: every page at three widths, one loan from application to payoff, and the setup of people, roles, parameters and a loan flow. |
 
 ## Run the tests
 
@@ -25,7 +25,7 @@ The newest Windows (`.exe`), macOS (`.dmg`) and Linux (`.deb`, `.AppImage`) inst
 cargo test                                   # rules and end-to-end core tests
 cargo run -p mos-devserver &                 # http://127.0.0.1:4870 with sample data
 npm install playwright && npx playwright install chromium
-node tests/ui/crawl.js && node tests/ui/journey.js
+node tests/ui/crawl.js && node tests/ui/journey.js   # restart the server, then: node tests/ui/setup.js
 ```
 
 `journey.js` changes the sample data, so restart the test server before running it again. The test server handles one browser at a time.

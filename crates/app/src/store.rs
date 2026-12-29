@@ -175,6 +175,59 @@ impl Data {
         d.load_ledger(db)?;
         Ok(d)
     }
+    /// Ids of loans outside this person's reach, and of everything that belongs to them.
+    pub fn hidden(&self, me: &User) -> HashSet<String> {
+        let mut h = HashSet::new();
+        if !me.scoped() {
+            return h;
+        }
+        let home = |l: &Loan| {
+            if l.branch.is_empty() {
+                self.users.iter().find(|u| u.id == l.lo).map(|u| u.branch.as_str()).unwrap_or_default().to_string()
+            } else {
+                l.branch.clone()
+            }
+        };
+        let mine = |l: &Loan| {
+            l.lo == me.id
+                || self.tasks.iter().any(|t| t.reference == l.id && t.done.is_none() && t.owner.as_ref() == Some(&me.id))
+                || (me.scope == "branch" && home(l) == me.branch)
+        };
+        h.extend(self.loans.iter().filter(|l| !mine(l)).map(|l| l.id.clone()));
+        let gone = |x: &Option<String>| x.as_ref().is_none_or(|x| h.contains(x));
+        // An account that came from another servicer has no branch, so a limited person doesn't see it.
+        let accts: HashSet<String> = self.accts.iter().filter(|a| gone(&a.loan)).map(|a| a.id.clone()).collect();
+        let out = |x: &str| h.contains(x) || accts.contains(x);
+        let mut more: Vec<String> = vec![];
+        more.extend(self.docs.iter().filter(|x| out(&x.loan)).map(|x| x.id.clone()));
+        more.extend(self.alerts.iter().filter(|x| out(&x.loan)).map(|x| x.id.clone()));
+        more.extend(self.tasks.iter().filter(|x| out(&x.reference)).map(|x| x.id.clone()));
+        more.extend(self.lossmit.iter().filter(|x| out(&x.acct)).map(|x| x.id.clone()));
+        more.extend(self.complaints.iter().filter(|x| out(&x.acct)).map(|x| x.id.clone()));
+        more.extend(self.cases.iter().filter(|x| x.loan.iter().chain(&x.acct).any(|r| out(r))).map(|x| x.id.clone()));
+        h.extend(accts);
+        h.extend(more);
+        h
+    }
+    /// Drop what this person may not see. Never save the result.
+    pub fn keep_only(&mut self, me: &User) {
+        let h = self.hidden(me);
+        if h.is_empty() {
+            return;
+        }
+        let ok = |id: &str| !h.contains(id);
+        self.loans.retain(|x| ok(&x.id));
+        self.docs.retain(|x| ok(&x.id));
+        self.cases.retain(|x| ok(&x.id));
+        self.alerts.retain(|x| ok(&x.id));
+        self.tasks.retain(|x| ok(&x.id));
+        self.accts.retain(|x| ok(&x.id));
+        self.lossmit.retain(|x| ok(&x.id));
+        self.complaints.retain(|x| ok(&x.id));
+        self.notes.retain(|n| !n.href.split('-').any(|p| h.contains(p)));
+        self.calls.retain(|c| !c.purpose.split(' ').any(|p| h.contains(p)));
+        self.leads.retain(|l| l.loan.as_ref().is_none_or(|x| ok(x)));
+    }
     /// Organization setup only. This is all the platform console ever loads: no borrower or loan rows.
     pub fn load_control(db: &Db, t: &str) -> Res<Self> {
         let tenant: String =

@@ -22,6 +22,7 @@ const PROV=['Reserve tenant identifier','Create data namespace and row policies'
 // loans
 const lid=l=>'loan-'+l.id;
 const calc=l=>K0(l).calc,gates=l=>K0(l).gates,open=l=>l.stage>7||l.closed?[]:K0(l).gates.filter(g=>!g.ok);
+const place=l=>K0(l).place||STAGES[l.stage];
 const attn=l=>!l.closed&&K0(l).attn,why=l=>K0(l).why;
 const activeHolds=l=>l.holds.filter(x=>!x.released);
 const ldocs=l=>S.docs.filter(d=>d.loan===l.id);

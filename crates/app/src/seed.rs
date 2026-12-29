@@ -138,7 +138,7 @@ fn loan(d: &mut Data, today: NaiveDate, s: Spec) -> usize {
         l.aus = Some(calc::program_check(&l, &d.tenant, day(-4)));
         l.decision =
             Some(Decision { kind: "Approved".into(), at: Some(day(-4)), by: "Uma Reyes".into(), note: "Meets program settings.".into() });
-        l.conds = standard_conditions();
+        l.conds = standard_conditions(&Default::default());
         l.lock = mortgage_domain::model::Lock {
             status: LockStatus::Locked,
             rate: l.rate,
@@ -146,6 +146,7 @@ fn loan(d: &mut Data, today: NaiveDate, s: Spec) -> usize {
             at: Some(day(-8)),
             expires: Some(day(20 + i as i64 % 9)),
             by: "Leo Marsh".into(),
+            req: String::new(),
             log: vec![],
         };
     }
@@ -278,7 +279,7 @@ fn account(d: &mut Data, today: NaiveDate, i: usize, s: Acct) -> Res<()> {
     if s.behind > 1 {
         let f = frac(a.pi, 4, 100);
         a.post(
-            entry("FEE", "Late fee".into(), "Rule: late fee", format!("{id}lf"), add(today, -12)),
+            entry("FEE", "Late fee".into(), "Rule: late fee", format!("late-{id}-{}", a.next), add(today, -12)),
             vec![dr(Gl::Feer, f), cr(Gl::Fee, f)],
             0,
         )?;
@@ -452,6 +453,7 @@ pub fn sample(secrets: &mut SecretBroker, today: NaiveDate) -> Res<Vec<Data>> {
             at: at(-9),
             expires: at(21),
             by: s("Leo Marsh"),
+            req: String::new(),
             log: vec![],
         };
     }
