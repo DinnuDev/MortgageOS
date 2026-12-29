@@ -32,7 +32,7 @@ await L('u-proc','verification');for(let i=0;i<6;i++){await p.locator('main butt
 await L('u-proc','title');await c('Order title');await c('Simulate commitment');await L('u-proc','property');await c('Order appraisal');await c('Simulate report');await adv('u-proc','Underwriting');
 await L('u-uw','property');await c('Accept value');await L('u-uw','underwriting');await c('Run underwriting');await f('note','Meets program settings');await c('Record decision');await adv('u-uw','Conditional approval');
 await L('u-proc','title');await c('Ask title agent');await as('u-part','partner');await f('ev','Release TEST-1');await c('Send to lender');await L('u-proc','title');await p.locator('main button.p',{hasText:/^Clear$/}).click();await idle();await reason();
-await L('u-lo','pricing');await p.waitForTimeout(200);await c('Request this rate');await c('Confirm lock');eq('lock',await ln('lock.status'),'locked');
+await L('u-lo','pricing');await p.waitForTimeout(200);await c('Request this rate');await L('u-fund','pricing');await c('Confirm lock');eq('lock',await ln('lock.status'),'locked');
 await L('u-proc','conditions');for(let i=0;i<4;i++){await c('Submit evidence');await reason()}await L('u-uw','conditions');for(let i=0;i<4;i++){await p.locator('main table button.p',{hasText:/^Clear$/}).first().click();await idle()}
 await adv('u-uw','Clear to close');
 await L('u-close','disclosures');await c('Send electronically');await c('Simulate borrower receipt');await L('u-close','closing');const er=await ln('x.earliest');
