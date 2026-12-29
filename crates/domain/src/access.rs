@@ -26,12 +26,20 @@ macro_rules! perms { ($($v:ident = $s:literal),* $(,)?) => {
     }
 }}
 perms! {
-    LoanCreate = "loan.create", LoanEdit = "loan.edit", Doc = "doc", Order = "order", Lock = "lock",
+    LoanCreate = "loan.create", LoanEdit = "loan.edit", Doc = "doc", Order = "order", Lock = "lock", LockConfirm = "lock.confirm",
     Disclose = "disclose", Advance = "advance", CondSubmit = "cond.submit", CondClear = "cond.clear",
     Decide = "decide", HoldPlace = "hold.place", HoldRelease = "hold.release", Legal = "legal", Fraud = "fraud",
     Closing = "closing", Callback = "callback", Fund = "fund", Record = "record", Deliver = "deliver", Pay = "pay",
     Escrow = "escrow", Lossmit = "lossmit", Complaint = "complaint", Rule = "rule", Admin = "admin",
     Platform = "platform", Borrower = "borrower", Partner = "partner",
+}
+
+impl Perm {
+    /// Giving someone one of these needs a second person once the organization is live.
+    pub fn sensitive(self) -> bool {
+        use Perm::*;
+        matches!(self, Admin | Rule | Decide | CondClear | HoldRelease | LockConfirm | Callback | Fund | Deliver | Pay | Escrow)
+    }
 }
 
 impl Role {
@@ -45,7 +53,7 @@ impl Role {
             Role::Underwriter => &[Doc, Decide, CondSubmit, CondClear, HoldPlace, Advance, Order],
             Role::Compliance => &[HoldPlace, HoldRelease, Legal, Disclose, Rule, Complaint, Fraud],
             Role::Closer => &[Closing, Callback, CondSubmit, Advance, Record, Disclose, HoldPlace],
-            Role::Funder => &[Fund, Record, Deliver, Advance, HoldPlace],
+            Role::Funder => &[Fund, LockConfirm, Record, Deliver, Advance, HoldPlace],
             Role::Servicing => &[Pay, Escrow, Lossmit, Complaint, HoldPlace],
             Role::Borrower => &[Borrower],
             Role::Partner => &[Partner],

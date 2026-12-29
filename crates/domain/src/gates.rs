@@ -1,6 +1,7 @@
 //! What must be true before a loan can leave its stage. One list drives tasks, attention and the Advance command.
 use crate::access::Role;
 use crate::calendar::{self as cal, DayKind};
+use crate::flow;
 use crate::model::*;
 use crate::reference::{CHECKS, STAGES};
 use chrono::NaiveDate;
@@ -13,10 +14,15 @@ pub struct Policy<'a> {
     pub hol: &'a [Holiday],
     pub rules: &'a [Rule],
     pub docs: &'a [DocReq],
+    pub flows: &'a [Flow],
 }
-impl Policy<'_> {
+impl<'a> Policy<'a> {
+    /// The flow version this loan started with. Loans from before the first published version have none.
+    pub fn flow(&self, l: &Loan) -> Option<&'a Flow> {
+        self.flows.iter().find(|f| f.v == l.flow)
+    }
     pub fn param(&self, k: &str) -> i64 {
-        self.rules.iter().find(|r| r.k == k).map(|r| r.param).unwrap_or(0)
+        self.rules.iter().find(|r| r.k == k).map(|r| r.at(self.today)).unwrap_or(0)
     }
     pub fn general(&self, d: NaiveDate, k: &str) -> NaiveDate {
         cal::add_business(d, self.param(k), DayKind::General, self.hol)
@@ -38,13 +44,20 @@ impl<'a> File<'a> {
         let id = self.loan.id.as_str();
         self.docs.iter().filter(move |d| d.loan == id)
     }
-    pub fn missing(&self, p: &Policy<'a>) -> Vec<&'a str> {
-        p.docs
+    pub fn required(&self, p: &Policy<'a>) -> Vec<&'a str> {
+        let mut v: Vec<&str> = p
+            .docs
             .iter()
             .filter(|r| r.applies == "all" || r.applies == self.loan.purpose.label())
-            .filter(|r| !self.docs().any(|d| d.kind == r.kind))
+            .filter(|r| r.product.is_empty() || r.product == self.loan.product)
             .map(|r| r.kind.as_str())
-            .collect()
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|k| seen.insert(*k));
+        v
+    }
+    pub fn missing(&self, p: &Policy<'a>) -> Vec<&'a str> {
+        self.required(p).into_iter().filter(|k| !self.docs().any(|d| d.kind == *k)).collect()
     }
     pub fn conflicts(&self) -> Vec<&'a Field> {
         self.docs().flat_map(|d| &d.fields).filter(|f| f.status == FieldStatus::Conflict).collect()
@@ -56,16 +69,26 @@ impl<'a> File<'a> {
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Gate {
-    pub k: &'static str,
+    pub k: String,
     pub ok: bool,
-    pub label: &'static str,
+    pub label: String,
     pub tab: &'static str,
     pub role: Role,
     pub why: String,
+    /// The same thing phrased as work to do, with days allowed.
+    pub task: String,
+    pub days: i64,
+    /// The organization's own step, finished by recording it.
+    pub own: bool,
 }
 
 pub fn earliest_close(l: &Loan, p: &Policy) -> Date {
-    l.last_disc(DiscKind::CD).and_then(|d| d.received).map(|r| p.specific(r, "cd.wait"))
+    let cd = p.specific(l.last_disc(DiscKind::CD)?.received?, "cd.wait");
+    // The first Loan Estimate counts from the day it was sent, a revised one from the day it was received.
+    let mut le = l.disc.iter().filter(|d| d.kind == DiscKind::LE);
+    let first = le.next().map(|d| p.specific(d.sent, "le.wait"));
+    let revised = le.last().and_then(|d| d.received).map(|r| p.specific(r, "le.rev"));
+    [Some(cd), first, revised].into_iter().flatten().max()
 }
 pub fn rescission_ends(l: &Loan, p: &Policy) -> Date {
     if l.rescindable() {
@@ -85,7 +108,10 @@ pub fn gates(f: File, p: &Policy, stage: u8) -> Vec<Gate> {
     use Role::*;
     let l = f.loan;
     let mut g: Vec<Gate> = vec![];
-    let mut a = |k, ok, label, tab, role, why: String| g.push(Gate { k, ok, label, tab, role, why });
+    let mut a = |k: &str, ok, label: &str, tab, role, why: String| {
+        let (task, days) = task_for(k);
+        g.push(Gate { k: k.into(), ok, label: label.into(), tab, role, why, task: task.into(), days, own: false })
+    };
     let no = String::new;
     let done = |k: &str| l.verif(k) == VerifStatus::Complete;
     let conds = |cats: &[CondCat]| {
@@ -278,14 +304,54 @@ pub fn gates(f: File, p: &Policy, stage: u8) -> Vec<Gate> {
         }
         _ => {}
     }
+    if let Some(fl) = p.flow(l) {
+        g.retain(|x| !fl.off(&x.k));
+        for x in &mut g {
+            if let Some(b) = fl.built.iter().find(|b| b.k == x.k) {
+                x.role = b.role.unwrap_or(x.role);
+                x.days = if b.days > 0 { b.days } else { x.days };
+            }
+        }
+        g.extend(own_steps(fl, &stage.to_string(), l));
+    }
     g
+}
+fn own_steps(f: &Flow, at: &str, l: &Loan) -> Vec<Gate> {
+    f.steps_at(at, l)
+        .map(|s| Gate {
+            k: s.key(),
+            ok: l.steps.contains_key(&s.id),
+            label: s.n.clone(),
+            tab: "overview",
+            role: s.role.unwrap_or(Role::Processor),
+            why: String::new(),
+            task: s.n.clone(),
+            days: s.days,
+            own: true,
+        })
+        .collect()
+}
+/// What this loan needs where it is now, in a built-in stage or one the organization added.
+pub fn current(f: File, p: &Policy) -> Vec<Gate> {
+    let l = f.loan;
+    if l.stage > 7 {
+        return vec![];
+    }
+    match (&l.sub, p.flow(l)) {
+        (Some(s), Some(fl)) => own_steps(fl, s, l),
+        _ => gates(f, p, l.stage),
+    }
+}
+/// Where the loan goes next.
+pub fn next(l: &Loan, p: &Policy) -> (u8, Option<String>) {
+    flow::next(l, p.flow(l))
 }
 
 pub fn blocking(f: File, p: &Policy) -> Vec<Gate> {
     if f.loan.closed.is_some() || f.loan.stage > 7 {
         return vec![];
     }
-    gates(f, p, f.loan.stage).into_iter().filter(|g| !g.ok).collect()
+    current(f, p).into_iter().filter(|g| !g.ok).collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -395,7 +461,7 @@ mod tests {
     }
     fn with<T>(today: &str, f: impl FnOnce(&Policy) -> T) -> T {
         let (hol, rules, docs) = (reference::federal_holidays(), reference::rules(), reference::doc_reqs());
-        f(&Policy { today: d(today), hol: &hol, rules: &rules, docs: &docs })
+        f(&Policy { today: d(today), hol: &hol, rules: &rules, docs: &docs, flows: &[] })
     }
     fn file(l: &Loan) -> File<'_> {
         File { loan: l, docs: &[], cases: &[] }
@@ -429,6 +495,25 @@ mod tests {
             l.closing.date = Some(d("2027-01-02"));
             assert!(wait(&l));
         });
+    }
+    #[test]
+    fn closing_waits_seven_business_days_after_the_first_estimate() {
+        let mut l = Loan { stage: 4, ..Default::default() };
+        let mut send = |kind, sent: &str| {
+            l.disc.push(Disclosure {
+                id: sent.into(),
+                kind,
+                v: 1,
+                sent: d(sent),
+                method: "E-sign".into(),
+                received: Some(d(sent)),
+                why: None,
+            })
+        };
+        send(DiscKind::LE, "2026-12-07");
+        send(DiscKind::CD, "2026-12-08");
+        // Tue 8 to Tue 15, skipping Sunday 13.
+        with("2026-12-09", |p| assert_eq!(earliest_close(&l, p), Some(d("2026-12-15"))));
     }
     #[test]
     fn rescission_applies_to_primary_refinance_only() {

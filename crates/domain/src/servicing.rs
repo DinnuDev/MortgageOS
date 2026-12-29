@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn escrow_finds_the_low_month() {
         let (hol, rules) = (reference::federal_holidays(), reference::rules());
-        let p = Policy { today: d("2026-12-28"), hol: &hol, rules: &rules, docs: &[] };
+        let p = Policy { today: d("2026-12-28"), hol: &hol, rules: &rules, docs: &[], flows: &[] };
         let e = escrow_plan(&acct(), &p);
         assert_eq!((e.low, e.annual, e.cushion, e.new_mo), (-30_000, 120_000, 19_200, 10_000));
         assert_eq!(new_escrow(&e), 10_000 + 4_100);
@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn error_notice_clock_uses_open_days() {
         let (hol, rules) = (reference::federal_holidays(), reference::rules());
-        let p = Policy { today: d("2026-12-28"), hol: &hol, rules: &rules, docs: &[] };
+        let p = Policy { today: d("2026-12-28"), hol: &hol, rules: &rules, docs: &[], flows: &[] };
         let mut c = Request { cls: Some(ReqClass::NOE), at: d("2026-12-23"), ..Default::default() };
         // Thu 24, (Fri 25 holiday), Mon 28, Tue 29, Wed 30, Thu 31.
         assert_eq!(request_due(&c, &p), ("Acknowledge", d("2026-12-31")));
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn foreclosure_needs_every_requirement() {
         let (hol, rules) = (reference::federal_holidays(), reference::rules());
-        let p = Policy { today: d("2027-06-01"), hol: &hol, rules: &rules, docs: &[] };
+        let p = Policy { today: d("2027-06-01"), hol: &hol, rules: &rules, docs: &[], flows: &[] };
         let mut a = acct();
         a.early = Early { live: Some(p.today), write: Some(p.today) };
         a.fc = Some(Foreclosure { mil: Some(p.today), ..Default::default() });
