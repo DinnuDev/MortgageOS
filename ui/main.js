@@ -8,6 +8,6 @@ addEventListener('hashchange',setRoute);
 $('#modal').addEventListener('cancel',e=>{e.preventDefault();ui.modal=null;render()});
 $('#modal').addEventListener('click',e=>{if(e.target===$('#modal')){ui.modal=null;render()}});
 palKeys();
-const check1=async()=>{const r=await send('status').catch(()=>null);const s=r?.value?.state;if(!s){gate='fail';render()}else if(s!=='open'&&S)A.lock().then(render);return s};
+const check1=async()=>{const r=await send('status').catch(()=>null);const s=r?.value?.state;appVersion=r?.value?.version||'';if(!s){gate='fail';render()}else if(s!=='open'&&S)A.lock().then(render);return s};
 setInterval(()=>{if(S)check1()},30000);
 check1().then(async s=>{if(s==='open'){await core('snapshot');setRoute()}else if(s){gate=s;render()}});

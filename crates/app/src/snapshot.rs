@@ -122,7 +122,7 @@ pub fn build(db: &rusqlite::Connection, d: &Data, me: &User, pol: &Pol, s: Share
     let admin = role == Role::Admin;
     let audit = if staff || operator { audit_page(db, &d.tenant.id, 900)? } else { vec![] };
     let mut o = json!({
-        "sample": s.sample, "clock": s.clock, "today": pol.today, "now": s.now, "tour": s.tour, "personas": s.personas, "actor": me.id, "me": me, "can": d.tenant.perms_of(me),
+        "version": env!("CARGO_PKG_VERSION"), "sample": s.sample, "clock": s.clock, "today": pol.today, "now": s.now, "tour": s.tour, "personas": s.personas, "actor": me.id, "me": me, "can": d.tenant.perms_of(me),
         "tenants": [], "users": [], "branches": [], "loans": [], "docs": [], "cases": [], "alerts": [], "leads": [], "tasks": [], "notes": [], "conns": [], "calls": [], "hooks": [], "accts": [], "lossmit": [], "complaints": [], "rules": [], "grants": [], "incidents": [], "audit": [],
         "jobs": d.jobs.len(), "settle": s.settle, "iso": s.iso,
     });
@@ -140,7 +140,7 @@ pub fn build(db: &rusqlite::Connection, d: &Data, me: &User, pol: &Pol, s: Share
             let a = t.users.iter().find(|u| u.role() == Role::Admin);
             let x = &t.tenant;
             rows.push(json!({
-                "id": x.id, "name": x.name, "type": x.kind, "tier": x.tier, "ver": x.ver, "status": x.status, "mods": x.mods, "history": x.history, "adminSign": x.admin_sign, "opSign": x.op_sign, "provN": x.prov_n, "created": x.created, "offReq": x.off_req, "made": x.made, "states": [], "holidays": [],
+                "id": x.id, "name": x.name, "type": x.kind, "tier": x.tier, "ver": env!("CARGO_PKG_VERSION"), "status": x.status, "mods": x.mods, "history": x.history, "adminSign": x.admin_sign, "opSign": x.op_sign, "provN": x.prov_n, "created": x.created, "offReq": x.off_req, "made": x.made, "states": [], "holidays": [],
                 "setup": setup(t), "admin": a.map(|a| json!({"id": a.id, "name": a.name, "off": a.off})), "failing": t.conns.iter().filter(|c| matches!(c.status, ConnStatus::Degraded | ConnStatus::Error)).count(), "quarantined": t.hooks.iter().filter(|h| h.status.starts_with("Quar")).count(), "jobs": t.jobs.len(),
                 "health": live.map(|g| json!({"grant": g.id, "scope": g.scope, "conns": t.conns.iter().map(|c| json!({"name": c.name, "status": c.status})).collect::<Vec<_>>()})),
             }));
@@ -180,6 +180,7 @@ pub fn build(db: &rusqlite::Connection, d: &Data, me: &User, pol: &Pol, s: Share
         return Ok(o);
     }
     let mut t = serde_json::to_value(&d.tenant)?;
+    t["ver"] = json!(env!("CARGO_PKG_VERSION"));
     t["setup"] = json!(setup(d));
     t["step"] = json!(next_step(d).map(|n| json!({ "ok": n.0, "label": n.1, "missing": n.2 })));
     t["cal"] = json!({ "open3": mortgage_domain::calendar::add_business(pol.today, 3, mortgage_domain::calendar::DayKind::General, p.hol), "legal3": mortgage_domain::calendar::add_business(pol.today, 3, mortgage_domain::calendar::DayKind::Specific, p.hol), "leDue": p.general(pol.today, "le.days") });
